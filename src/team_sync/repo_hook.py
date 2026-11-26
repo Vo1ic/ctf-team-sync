@@ -27,7 +27,16 @@ def updates():
 def pre_receive(repo, branch):
     for _, new, ref in updates():
         if not branch or ref != f"refs/heads/{branch}":
-            say(f"you may push only to {branch or '(no branch for this identity)'}; got {ref}")
+            who = os.environ.get("TEAM_SYNC_ACTOR_NAME", "?")
+            say(
+                f"you are authenticated as {who}; that identity may push only to "
+                f"{branch or '(no branch)'}, not {ref}."
+            )
+            say(
+                "If that is not you, git is using another identity's token (a URL with a "
+                "token, a stored credential or the owner's file): run the `git.setup` "
+                "line from repo_info in this clone and push again."
+            )
             return 1
         if new == ZERO:
             say("deleting branches is not allowed")

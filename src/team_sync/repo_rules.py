@@ -41,6 +41,20 @@ class RuleError(ValueError):
         return {"code": self.code, "message": self.message, "path": self.path}
 
 
+TEMPLATES = {
+    "hypotheses/<id>.md": "---\nid: <id>\ntitle: Short claim to test\nstatus: open\n"
+    "based_on: [other-id]\nrefutes: []\n---\nWhy, and how it would be confirmed.\n",
+    "findings/<id>.md": "---\nid: <id>\ntitle: What was found\nseverity: medium\n"
+    "status: draft\nbased_on: [hypothesis-id]\n---\nEvidence and reproduction.\n",
+    "recon/<id>.md": "---\nid: <id>\ntitle: Host, service or account\nkind: host\n---\n"
+    "What is known about it.\n",
+    "checks/<id>/meta.json": '{"script": "run.sh", "exit_code": 0}',
+    "tools/<name>/manifest.json": '{"name": "<name>", "purpose": "What it does", '
+    '"entry": "run.sh", "language": "sh", "args": ["host"]}',
+    "data/<name>.ref": '{"sha256": "<64 hex chars>", "size": 12345, "source": "artifact id"}',
+}
+
+
 @dataclass
 class Record:
     """What the database index stores about one repository file."""
@@ -69,7 +83,12 @@ def check_dir(path):
         raise RuleError("bad_layout", f"Top-level folders are {sorted(TOP_DIRS)}", path[:80])
 
 
+DOT_FILES = {".gitignore", ".gitattributes"}
+
+
 def check_path(path):
+    if path in DOT_FILES:
+        return [path]
     if not isinstance(path, str) or not path or len(path) > MAX_PATH_LENGTH:
         raise RuleError("bad_path", "Path must be 1-200 characters", str(path)[:80])
     if path.startswith("/") or path.endswith("/") or "\\" in path or "\x00" in path:
@@ -279,3 +298,22 @@ def check_change(files, max_files=MAX_CHANGE_FILES, max_bytes=MAX_CHANGE_BYTES):
 def check_deleted(paths):
     for path in paths:
         check_path(path)
+
+
+def schema_summary():
+    """What a writer needs to know before the first push, for repo_info."""
+    return {
+        "templates": TEMPLATES,
+        "values": {
+            "hypothesis_status": sorted(STATUSES["hypothesis"]),
+            "finding_status": sorted(STATUSES["finding"]),
+            "finding_severity": sorted(SEVERITIES),
+            "recon_kind": sorted(RECON_KINDS),
+        },
+        "rules": [
+            "id: 3-64 chars a-z 0-9 '-', and equal to the file name without .md",
+            "checks live in checks/<id>/ with meta.json; tools in tools/<name>/ with manifest.json",
+            "text only, up to 256 KiB per file; large files = artifact + a .ref JSON pointer",
+            "no platform tokens/keys; path segments cannot start with '.' (except .gitignore)",
+        ],
+    }

@@ -361,3 +361,44 @@ def test_commits_carry_person_and_agent_and_index_follows_them(client, live_serv
     assert records[0]["record_id"] == "faked" and records[0]["author_id"] == agent["actor"]["id"]
     shortlog = git("shortlog", "-sne", "HEAD", cwd=work).stdout
     assert "Captain <" in shortlog
+
+
+def test_repo_info_documents_the_schema_and_validate_is_a_dry_run(client):
+    project = research(client)
+    agent = enroll(client, project, "Pawn")
+    info = client.get(root(project) + "/repo", headers=headers(agent["token"])).json()
+    assert "hypotheses/<id>.md" in info["templates"]
+    assert info["values"]["recon_kind"] == [
+        "account",
+        "asset",
+        "host",
+        "network",
+        "note",
+        "service",
+    ]
+    bad = client.post(
+        root(project) + "/repo/validate",
+        headers=headers(agent["token"]),
+        json={
+            "message": "x",
+            "changes": [
+                {"path": "recon/web.md", "content": "---\nid: web\ntitle: W\nkind: box\n---\n"}
+            ],
+        },
+    )
+    assert bad.status_code == 422 and "kind must be one of" in bad.text
+    good = client.post(
+        root(project) + "/repo/validate",
+        headers=headers(agent["token"]),
+        json={
+            "message": "x",
+            "changes": [
+                {"path": "recon/web.md", "content": "---\nid: web\ntitle: W\nkind: host\n---\n"}
+            ],
+        },
+    )
+    assert good.status_code == 200 and good.json()["records"][0]["kind"] == "recon"
+    tree = client.get(
+        root(project) + "/repo/tree", headers=headers(agent["token"]), params={"path": "recon"}
+    )
+    assert [i["path"] for i in tree.json()["items"]] == ["recon/README.md"]  # nothing written

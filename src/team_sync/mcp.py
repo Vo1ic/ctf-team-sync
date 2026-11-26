@@ -6,6 +6,8 @@ fixing a URL/port or switching projects never requires restarting the host sessi
 
 import json
 import os
+import shlex
+import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
@@ -126,6 +128,10 @@ async def request(ctx: Context, method: str, path: str, **kwargs):
     """Send one API request, translating transport failures into actionable tool errors."""
     current = bridge(ctx)
     http = await current.connect()
+    problem = current.resolved.project_check() if current.resolved else None
+    if problem:
+        # Reading or writing another team's data is worse than any inconvenience: stop here.
+        raise ToolError(json.dumps(problem, ensure_ascii=False))
     try:
         response = await http.request(method, path, **kwargs)
     except httpx.HTTPError as error:
@@ -141,11 +147,12 @@ async def request(ctx: Context, method: str, path: str, **kwargs):
     return response
 
 
-async def get(ctx, path, **params):
+async def get(ctx, path, /, **params):
+    # Positional-only: tools pass query parameters that may themselves be called `path`.
     return result(await request(ctx, "GET", path, params=params or None))
 
 
-async def post(ctx, path, **kwargs):
+async def post(ctx, path, /, **kwargs):
     return result(await request(ctx, "POST", path, **kwargs))
 
 
@@ -945,9 +952,9 @@ async def ask_expert(
     Strip the context: ask about the technique or tool in general, as in a course
     ("How does nmap -sV detect service versions?", "What distinguishes a Vigenere cipher
     from a repeating-key XOR?"). Addresses, URLs, paths, long encoded strings, flags and
-    file attachments are rejected. Apply the answer yourself. The answer arrives as an
-    urgent inbox message and as a finding on your task; at most 5 open questions per
-    participant.
+    file attachments are rejected (GUIDs are fine). At most 500 characters. Apply the answer
+    yourself. The answer arrives as an urgent inbox message and as a finding on your task;
+    at most 5 open questions per participant.
     """
     return await command(
         s.AgentAction(
@@ -976,8 +983,9 @@ async def answer_question(
     evidence: str = "",
 ) -> dict:
     """Answer a question task you claimed (update_task claim first). The answer becomes a
-    finding linked to the asker's task and is sent to the asker. Say what you are unsure
-    about; set confidence honestly."""
+    finding linked to the asker's task and is sent to the asker; the question task is then
+    closed (done) automatically, no separate update_task(complete) is needed. Say what you
+    are unsure about; set confidence honestly."""
     return await command(
         s.AgentAction(
             operation="question.answer",
@@ -1037,12 +1045,29 @@ async def repo_info(ctx: Context) -> dict:
     """Research repository of this project: head, the branch you may push to, layout, limits.
 
     Layout: SCOPE.md, RULES.md, README.md and recon/, hypotheses/, checks/, findings/,
-    tools/, report/, notes/, data/. Records are markdown with front-matter. Big files are
+    tools/, report/, notes/, data/. Records are markdown with front-matter; the result
+    carries `templates` and allowed `values` for each record type. Big files are
     artifacts plus a small `.ref` JSON pointer (sha256, size). For many files use git:
-    `git clone` the server's git_path with your token as the password, commit, and
+    `git clone` the `git.remote` below (no token in the URL), run `git.setup` once in the
+    clone so git uses YOUR identity's credentials, set git_identity, commit, and
     `git push origin HEAD:refs/heads/<your branch>`; it is promoted to main automatically.
+    Never put a token in a URL or use another identity's file: pushes are authored by it.
     """
-    return await get(ctx, "repo")
+    data = await get(ctx, "repo")
+    resolved = bridge(ctx).resolved
+    access = (resolved.agent_file or resolved.access_file) if resolved else None
+    if access:
+        program = "import sys; from team_sync.agent import main; sys.exit(main())"
+        helper = (
+            f"{shlex.quote(sys.executable)} -c {shlex.quote(program)} "
+            f"--access-file {shlex.quote(access)} git-credential"
+        )
+        data["git"] = {
+            "remote": f"{resolved.url}{data['git_path']}",
+            "setup": f"git config credential.helper {shlex.quote('!' + helper)}",
+            "authenticated_as": resolved.actor["name"],
+        }
+    return data
 
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
@@ -1080,10 +1105,21 @@ async def repo_records(ctx: Context, kind: str | None = None, status: str | None
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
 async def repo_tools(ctx: Context) -> dict:
-    """Shared scripts in tools/ with their status. Run a tool automatically ONLY when
-    status is "verified" (a person checked this exact content). "unverified",
-    "changed_since_decision" and "rejected" tools must not be run by you."""
+    """Shared scripts in tools/ with author-independent status. You do not need a person's
+    approval to use a tool: "verified" means a person already read this exact content, so
+    run it freely. Otherwise (unverified, changed_since_decision) read the code first and
+    run it when it stays inside the project scope and does what its manifest says; ask a
+    human only if you doubt that. Never run a "rejected" tool."""
     return await get(ctx, "repo/tools")
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+async def repo_validate(message: str, changes: list[s.RepoChange], ctx: Context) -> dict:
+    """Dry run of repo_write: checks paths, front-matter, manifests and secrets and says what
+    is wrong, without committing. repo_info lists templates and allowed values; use this
+    before a big push or when a 422 was hard to read."""
+    payload = s.RepoWrite(message=message, changes=changes).model_dump(mode="json")
+    return await post(ctx, "repo/validate", json=payload)
 
 
 @mcp.tool(annotations=ToolAnnotations(destructiveHint=False))

@@ -39,8 +39,9 @@ def test_context_shows_who_does_what_and_what_changed(client, project):
         )
     )
     after = context(client, project, iskra["token"], since=before["events_after"])
-    assert [(t["name"], t["state"]) for t in after["team"]] == [(hrim["actor"]["name"], "working")]
-    assert "Full nmap" in after["team"][0]["detail"]
+    row = next(t for t in after["team"] if t["name"] == hrim["actor"]["name"])
+    assert row["state"] == "working" and "Full nmap" in row["detail"]
+    assert all(t["name"] != iskra["actor"]["name"] for t in after["team"])  # never yourself
     kinds = {(c["type"], c["by"]) for c in after["changes"]}
     assert ("finding.create", hrim["actor"]["name"]) in kinds
     assert all(c["by"] != iskra["actor"]["name"] for c in after["changes"])
@@ -102,3 +103,33 @@ def test_everyone_is_told_to_stop_when_the_last_flag_is_confirmed(client, projec
     assert again["verification_status"] == "unverified"
     stops = [i for i in inbox(client, project, idle["token"]) if "розв'язано" in i["body"]]
     assert len(stops) == 1  # announced once
+
+
+def test_team_shows_last_action_even_without_activity_reports(client, project):
+    hrim, iskra = enroll(client, project, "Hrim"), enroll(client, project, "Iskra")
+    _, task = claimed_task(client, project, hrim["token"], "Takeoff")
+    seen = context(client, project, iskra["token"])
+    row = next(t for t in seen["team"] if t["name"] == hrim["actor"]["name"])
+    assert row["last_action"] == "task.claim" and row["last_action_at"]
+    assert seen["team"][0]["name"] == hrim["actor"]["name"]  # newest action first
+    small = context(client, project, iskra["token"], max_chars=4000, limit=1)
+    assert "truncated_sections" in small or not small["truncated"]
+
+
+def test_a_full_review_is_due_every_half_hour_and_resets_with_a_log(client, project):
+    from sqlalchemy import text
+
+    hrim = enroll(client, project, "Hrim")
+    assert context(client, project, hrim["token"])["project_state"]["review_due"] is False  # empty
+    claimed_task(client, project, hrim["token"], "Takeoff")
+    state = context(client, project, hrim["token"])["project_state"]
+    assert state["review_due"] is True and state["last_review_at"] is None
+    ok(execute(client, project, "log.create", {"body": "REVIEW: all quiet", "level": "info"}))
+    state = context(client, project, hrim["token"])["project_state"]
+    assert state["review_due"] is False and state["last_review_at"]
+    board = ok(client.get(root(project) + "/board", headers=headers(project["token"])))
+    assert board["project_state"]["review_due"] is False
+    engine = client.app.state.core.engine
+    with engine.begin() as connection:
+        connection.execute(text("update logs set created_at = created_at - interval '31 minutes'"))
+    assert context(client, project, hrim["token"])["project_state"]["review_due"] is True

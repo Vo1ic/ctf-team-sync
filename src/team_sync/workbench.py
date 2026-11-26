@@ -351,33 +351,44 @@ def workspace(core, db, project, actor, query):
                 item["assignee_name"] = names[item["assignee_id"]]
             if item.get("author_id") in names:
                 item["author_name"] = names[item["author_id"]]
-    team = [
-        {
-            "name": name,
-            "kind": kind,
-            "state": entry.state,
-            "detail": clip(entry.detail, 140),
-            "task_id": entry.task_id,
-            "updated_at": entry.updated_at.isoformat(),
-        }
-        for entry, name, kind in db.execute(
-            select(m.Activity, m.Actor.name, m.Actor.kind)
-            .join(
-                m.Actor,
-                and_(
-                    m.Actor.project_id == m.Activity.project_id, m.Actor.id == m.Activity.actor_id
-                ),
+    from team_sync.journal import ROUTINE as quiet
+
+    recent_by_actor = {}
+    for event in db.scalars(
+        select(m.Event)
+        .where(m.Event.project_id == project.id, m.Event.type.not_in(quiet))
+        .order_by(m.Event.seq.desc())
+        .limit(300)
+    ):
+        recent_by_actor.setdefault(event.actor_id, event)
+    activity_by_actor = {
+        entry.actor_id: entry
+        for entry in db.scalars(
+            select(m.Activity).where(
+                m.Activity.project_id == project.id, m.Activity.expires_at > timestamp
             )
-            .where(
-                m.Activity.project_id == project.id,
-                m.Activity.actor_id != actor.id,
-                m.Activity.expires_at > timestamp,
-                m.Actor.active.is_(True),
-            )
-            .order_by(m.Activity.updated_at.desc())
-            .limit(15)
         )
-    ]
+    }
+    team = []
+    for other_id, other_name in names.items():
+        if other_id == actor.id:
+            continue
+        entry, last = activity_by_actor.get(other_id), recent_by_actor.get(other_id)
+        if entry is None and last is None:
+            continue
+        team.append(
+            {
+                "name": other_name,
+                # Agents rarely report activity, so their last real action is shown too.
+                "state": entry.state if entry else None,
+                "detail": clip(entry.detail, 140) if entry else None,
+                "task_id": entry.task_id if entry else None,
+                "last_action": last.type if last else None,
+                "last_action_at": last.created_at.isoformat() if last else None,
+            }
+        )
+    team.sort(key=lambda row: row["last_action_at"] or "", reverse=True)
+    team = team[:15]
     changes = None
     if query.since is not None:
         from team_sync.journal import ROUTINE
@@ -468,6 +479,7 @@ def workspace(core, db, project, actor, query):
         "artifacts": "list_items(artifacts)",
         "flags_to_review": "list_items(flags)",
     }
+    shrunk = set()
     # 1) Shrink items to identity/state/version before dropping any of them.
     for name in reversed(content):
         if not oversize():
@@ -475,6 +487,7 @@ def workspace(core, db, project, actor, query):
         if content[name]["items"]:
             content[name]["items"] = [minimal(item) for item in content[name]["items"]]
             result["truncated"] = True
+            shrunk.add(name)
     # Awareness extras shrink before any section loses its items.
     if oversize():
         result["team"] = result["team"][:3]
@@ -499,6 +512,10 @@ def workspace(core, db, project, actor, query):
         if section_value.get("total", 0) > shown:
             section_value["omitted"] = section_value["total"] - shown
             section_value["more"] = hints.get(name, "list_items")
+    if result["truncated"]:
+        result["truncated_sections"] = sorted(
+            shrunk | {name for name, block in content.items() if block.get("omitted")}
+        )
     # Arbitrary project capability names can be large; do not let them defeat the budget.
     if len(json.dumps(result, ensure_ascii=False, indent=2)) > query.max_chars:
         result["project"]["capabilities"] = {"flags": bool(project.capabilities.get("flags"))}

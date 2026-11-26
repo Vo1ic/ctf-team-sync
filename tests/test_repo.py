@@ -194,3 +194,13 @@ def test_diverged_branches_merge_or_report_a_conflict(git_repo, tmp_path):
     code, message = push(fourth, git_repo, "agents/four-dddddd")
     assert code == 0 and "conflict" in message  # accepted as a branch, not promoted
     assert git_repo.read("notes/a.md")["content"] == b"three edits\n"
+
+
+def test_dot_files_for_git_are_allowed_but_other_dot_paths_are_not(git_repo):
+    done = git_repo.commit({".gitignore": b"*.zip\n"}, "A", "a@team-sync.invalid", "ignore")
+    assert done["records"][0].kind == "document"
+    for bad in (".env", ".github/workflows/x.yml", ".ssh/id"):
+        with pytest.raises(repo_rules.RuleError):
+            git_repo.commit({bad: b"x\n"}, "A", "a@team-sync.invalid", "x")
+    assert b"*.zip" in git_repo.read(".gitignore")["content"]
+    assert git_repo.read(".gitignore") is not None

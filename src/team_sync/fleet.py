@@ -10,6 +10,7 @@ from sqlalchemy import func, select
 
 from team_sync import models as m
 from team_sync.domain import fail, record
+from team_sync.state import project_state
 
 ONLINE_SECONDS = 90
 MAX_OPEN_QUESTIONS = 5
@@ -37,7 +38,11 @@ class FleetOperations:
                 )
             )
         )
-        title = data.question.strip()
+        text = data.question.strip()
+        title = text
+        if len(text) > 120:
+            cut = text[:120].rsplit(" ", 1)[0].rstrip(",.;:")
+            title = (cut or text[:120]) + "…"
         for question in open_questions:
             if question.title.strip().casefold() == title.casefold():
                 fail(
@@ -59,7 +64,7 @@ class FleetOperations:
             m.Task,
             kind="question",
             title=title[:200],
-            description=title[200:].strip() if len(title) > 200 else "",
+            description=text if title != text else "",
             challenge_id=challenge_id,
             parent_id=parent.id if parent else None,
             tags=list(dict.fromkeys(data.skills)),
@@ -616,6 +621,7 @@ class FleetOperations:
                 "project": {"id": project.id, "name": project.name},
                 "server_time": now.isoformat(),
                 "event_seq": project.event_seq,
+                "project_state": project_state(db, project),
                 "challenges": [
                     {
                         "id": c.id,
@@ -642,6 +648,13 @@ class FleetOperations:
                     for a in actors.values()
                     if a.active
                 ],
+                # Questions wait forever when nobody can answer: say so up front.
+                "experts_available": any(
+                    self._online(r, now)
+                    and not r.paused
+                    and any(p.get("answers_questions") for p in (r.profiles or []))
+                    for r in runners
+                ),
                 "runners": [
                     {
                         "id": r.id,

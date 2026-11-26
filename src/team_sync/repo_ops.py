@@ -148,6 +148,7 @@ class RepoOperations:
                 f"git config user.email '{actor['git_email']}'",
             },
             "git_path": f"/git/{project_id}.git",
+            **rules.schema_summary(),
             "layout": {"files": sorted(rules.TOP_FILES), "folders": sorted(rules.TOP_DIRS)},
             "limits": {
                 "file_bytes": rules.MAX_FILE_BYTES,
@@ -216,6 +217,18 @@ class RepoOperations:
                 {"path": r.path, "kind": r.kind, "id": r.record_id} for r in done["records"]
             ],
             "head": synced["head"],
+        }
+
+    @as_http_error
+    def repo_validate(self, project_id, token, data: s.RepoWrite):
+        """Dry run: the same rules a commit or push must pass, without writing anything."""
+        self.repo_session(project_id, token, write=True)
+        upserts = {c.path: c.content.encode("utf-8") for c in data.changes if not c.delete}
+        rules.check_deleted([c.path for c in data.changes if c.delete])
+        records = rules.check_change(upserts)
+        return {
+            "ok": True,
+            "records": [{"path": r.path, "kind": r.kind, "id": r.record_id} for r in records],
         }
 
     # ----- shared tools ----------------------------------------------------------------

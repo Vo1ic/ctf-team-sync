@@ -1,8 +1,13 @@
 """Project-level work state: the one place that says "everything is solved, stop"."""
 
+from datetime import timedelta
+
 from sqlalchemy import func, select
 
 from team_sync import models as m
+
+REVIEW_EVERY = timedelta(minutes=30)
+REVIEW_PREFIX = "REVIEW:"
 
 STOP_TEXT = (
     "Усі завдання розв'язано й флаги підтверджено. Не беріть і не приєднуйтесь до нових "
@@ -39,6 +44,12 @@ def project_state(db, project):
         or 0
     )
     uses_flags = bool((project.capabilities or {}).get("flags"))
+    now = db.scalar(select(func.clock_timestamp()))
+    last_review = db.scalar(
+        select(func.max(m.Log.created_at)).where(
+            m.Log.project_id == project.id, m.Log.body.startswith(REVIEW_PREFIX)
+        )
+    )
     stop = bool(uses_flags and total and solved >= total)
     state = {
         "work_state": "solved" if stop else "active" if total else "empty",
@@ -47,6 +58,11 @@ def project_state(db, project):
         "challenges_solved": solved,
         "open_tasks": open_work,
         "in_review": in_review,
+        # The coordinator owes the team a full analysis every 30 minutes of active work.
+        "last_review_at": last_review.isoformat() if last_review else None,
+        "review_due": bool(
+            total and not stop and (last_review is None or now - last_review > REVIEW_EVERY)
+        ),
     }
     if stop:
         state["instruction"] = STOP_TEXT

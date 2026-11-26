@@ -256,9 +256,13 @@ CONCRETE = {
 }
 
 
+UUID_TEXT = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.I)
+
+
 def check_abstract(text):
+    scanned = UUID_TEXT.sub("<id>", text)  # GUIDs and SIDs' format names are not secrets
     for what, pattern in CONCRETE.items():
-        if pattern.search(text):
+        if pattern.search(scanned):
             raise ValueError(
                 f"The question contains {what}. Ask a general, educational question about the "
                 "technique or tool (e.g. 'How does nmap -sV detect service versions?') without "

@@ -241,6 +241,30 @@ class Resolved:
     agent_file: str | None = None
     notes: list = field(default_factory=list)
 
+    def project_check(self, start=None):
+        """Compare this identity's project with the one `connect` recorded for the working
+        folder. Returns None when they agree or nothing was recorded, else the facts."""
+        found = find_marker(start or os.environ.get("TEAM_SYNC_WORKDIR") or os.getcwd())
+        if not found or found[1].get("project_id") == self.project_id:
+            return None
+        marker, data = found
+        return {
+            "code": "project_mismatch",
+            "message": "This session is bound to a different project than the folder it works "
+            "in. Team Sync tools are blocked until this is fixed; do not work around it.",
+            "expected_project": data.get("project_name"),
+            "expected_project_id": data.get("project_id"),
+            "actual_project": self.project_name,
+            "actual_project_id": self.project_id,
+            "access_file": self.access_file,
+            "access_file_source": self.source,
+            "folder_marker": str(marker),
+            "fix": "Find the team-sync entry that supplies this access file (the host config "
+            "of this folder, a parent folder or the user-level config), or run "
+            "`team-sync-agent doctor --dir .` and `team-sync-agent --access-file <owner.json> "
+            "connect --host <host> --dir .`, then restart the session.",
+        }
+
     @property
     def terminal_title(self):
         return f"{self.actor['name']} · {self.project_name or 'Team Sync'}"
@@ -262,7 +286,49 @@ class Resolved:
             "terminal_title": self.terminal_title,
             "set_terminal_title": f"printf '\\033]0;%s\\007' '{self.terminal_title}'",
             "notes": self.notes,
+            **self.mismatch_fields(),
         }
+
+    def mismatch_fields(self):
+        problem = self.project_check()
+        return {"project_mismatch": problem} if problem else {}
+
+
+MARKER = ".team-sync-project.json"
+
+
+def find_marker(start):
+    """The nearest folder marker written by `connect`, walking up from `start`."""
+    folder = Path(start).expanduser().resolve()
+    for parent in (folder, *folder.parents):
+        path = parent / MARKER
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict) and data.get("project_id"):
+            return path, data
+    return None
+
+
+def write_marker(folder, project_id, project_name, url):
+    path = Path(folder).expanduser().resolve() / MARKER
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "project_id": project_id,
+                "project_name": project_name,
+                "url": url,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    return path
 
 
 def api(http, url, project_id, token, method, path, **kwargs):

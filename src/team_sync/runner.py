@@ -273,7 +273,7 @@ def build_prompt(run, profile, owner_id, task=None):
         )
         if task:
             job += "\n\nThe question as asked (quoted):\n" + quoted(
-                f"{task['title']}\n\n{task.get('description', '')}"
+                task.get("description") or task["title"]
             )
     elif run["purpose"] == "coordinator":
         job = "Your job: exactly one coordination pass."

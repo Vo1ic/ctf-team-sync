@@ -469,3 +469,29 @@ def test_questions_must_stay_abstract(client, project):
         skills=["network"],
     )
     ok(fine)
+
+
+def test_guids_and_long_questions_behave(client, project):
+    pawn = enroll(client, project, "Pawn")
+    _, task = challenge_task(client, project, pawn["token"])
+    guid = (
+        "How does ACL inheritance work for object 3f2504e0-4f89-11d3-9a0c-0305e82c3301 style ids?"
+    )
+    assert ask(client, project, pawn["token"], task, question=guid).status_code == 200
+    long = (
+        "Explain, in general terms and without any specific target, how a service that issues "
+        "certificates from templates can be abused when enrollment rights are too broad, and "
+        "which configuration properties a defender should review first. " * 2
+    )[:480]
+    question = ok(ask(client, project, pawn["token"], task, question=long))
+    assert question["title"].endswith("…") and len(question["title"]) <= 125
+    assert question["description"] == long.strip()  # the full text is kept, not split mid-word
+    assert not question["title"][:-1].endswith(" ")
+
+
+def test_board_says_when_nobody_can_answer_questions(client, project):
+    owner = project["token"]
+    board = ok(
+        client.get(f"/api/v1/projects/{project['project']['id']}/board", headers=headers(owner))
+    )
+    assert board["experts_available"] is False

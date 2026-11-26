@@ -1846,7 +1846,7 @@ test("research page shows the repository read-only and lets a person verify a to
   );
   // Tools: unverified until a person decides; read-only for everything else.
   const tool = page.locator(".hint-line", { hasText: "Probe a port" });
-  await expect(tool).toContainText("Не перевірено");
+  await expect(tool).toContainText("Без підтвердження людини");
   await tool.getByRole("button", { name: "Переглянути код" }).click();
   await expect(page.locator("#modal")).toContainText("nc -z");
   await closeCard(page);

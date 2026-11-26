@@ -29,6 +29,10 @@ MAX_SEARCH = 100
 ALLOWED_MODES = {"100644", "100755"}
 
 SEED = {
+    ".gitignore": "# Big or sensitive material belongs in artifacts (data/*.ref), not in git.\n"
+    "*.zip\n*.tar\n*.tar.*\n*.gz\n*.7z\n*.pcap\n*.pcapng\n*.bin\n*.img\n*.iso\n*.exe\n"
+    "*.dll\n*.so\n*.core\n*.db\n*.pem\n*.key\n.env\nvenv/\n.venv/\n__pycache__/\n"
+    "node_modules/\n",
     "README.md": "# Research repository\n\nShared, structured notes of this research. "
     "Agents read and write it through the Team Sync repo tools or git.\n",
     "SCOPE.md": "# Scope\n\nWhat may be tested, from where and when. Binding for every agent.\n",

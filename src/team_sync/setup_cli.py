@@ -92,9 +92,24 @@ def add_parsers(commands):
         help="Write the MCP config for a host into a working folder, verify access, "
         "and say how to start the session",
     )
-    connect.add_argument("--host", choices=HOSTS, required=True)
+    connect.add_argument(
+        "--host",
+        required=True,
+        help="opencode, claude-code, codex, several separated by commas, or all",
+    )
     connect.add_argument("--dir", default=".", help="Folder the agent will be started in")
     connect.add_argument("--name", default="team-sync", help="MCP server name in the host")
+
+    credential = commands.add_parser(
+        "git-credential",
+        help="git credential helper: hands git THIS identity's token for the Team Sync server",
+    )
+    credential.add_argument("operation", nargs="?", default="get")
+
+    doctor = commands.add_parser(
+        "doctor", help="Show which project each agent host would use when started in a folder"
+    )
+    doctor.add_argument("--dir", default=".", help="The folder the agent is started in")
 
     workspace = commands.add_parser(
         "workspace", help="Create <root>/CTF.md and <root>/<category>/<challenge>/CHALLENGE.md"
@@ -146,6 +161,8 @@ COMMANDS = {
     "whoami",
     "mcp-config",
     "connect",
+    "git-credential",
+    "doctor",
     "workspace",
     "import-ctfd",
     "run",
@@ -162,6 +179,8 @@ def run(args):
         "whoami": whoami,
         "mcp-config": mcp_config,
         "connect": connect,
+        "git-credential": git_credential,
+        "doctor": doctor,
         "workspace": workspace,
         "import-ctfd": import_ctfd,
         "run": run_experiment,
@@ -491,33 +510,118 @@ def pinned_elsewhere(host, folder, project_id):
     return found
 
 
+def parse_hosts(value):
+    names = (
+        list(HOSTS)
+        if value.strip() == "all"
+        else [x.strip() for x in value.split(",") if x.strip()]
+    )
+    unknown = [name for name in names if name not in HOSTS]
+    if not names or unknown:
+        raise identity.IdentityError(
+            "bad_host",
+            f"Unknown host {unknown or value!r}",
+            f"Use {', '.join(HOSTS)}, a comma-separated list, or all.",
+        )
+    return list(dict.fromkeys(names))
+
+
 def connect(args):
     path = Path(access_path(args)).expanduser().resolve()
+    hosts = parse_hosts(args.host)
     with httpx.Client(timeout=20) as http:
         resolved = direct(http, args)
-    target, note = install_mcp(args.host, path, args.dir, args.name)
-    _, command_name, _ = HOST_FILES[args.host]
     folder = Path(args.dir).expanduser().resolve()
-    print(f"MCP team-sync {note}: {target}")
+    written = [(host, *install_mcp(host, path, args.dir, args.name)) for host in hosts]
+    marker = identity.write_marker(folder, resolved.project_id, resolved.project_name, resolved.url)
+    for host, target, note in written:
+        print(f"MCP team-sync for {host} {note}: {target}")
     print(f"Project: {resolved.project_name}; access file: {path}")
-    for item in pinned_elsewhere(args.host, folder, resolved.project_id):
-        print()
-        print(f"WARNING: {item['config']} also sets up team-sync for this folder, pinned to")
-        print(f"  {item['access_file']}")
-        print(
-            f"  (project {item['project_id'] or 'unreadable or missing file'}, not "
-            f"{resolved.project_id}). A session started here can load it and land in the"
-        )
-        print(
-            "  wrong project. Remove that team-sync entry, or work in a folder outside that tree."
-        )
+    print(f"Folder marker: {marker} (a session whose MCP serves another project is blocked)")
+    for host in hosts:
+        for item in pinned_elsewhere(host, folder, resolved.project_id):
+            print()
+            print(f"WARNING: {item['config']} also sets up team-sync for {host} here, pinned to")
+            print(f"  {item['access_file']}")
+            print(
+                f"  (project {item['project_id'] or 'unreadable or missing file'}, not "
+                f"{resolved.project_id}). A session started here can load it and land in the"
+            )
+            print("  wrong project. Remove that team-sync entry, or work outside that tree.")
     print()
     print("The agent reads MCP only when its session STARTS. Now:")
-    print(f"  1. Restart the agent in this folder:  cd {folder} && {command_name}")
-    print("  2. Ask it first: «виклич whoami». A callsign in the answer means it works;")
+    for host in hosts:
+        print(f"  1. Restart {host} in this folder:  cd {folder} && {HOST_FILES[host][1]}")
+    print("  2. Ask it first: «виклич whoami». A callsign and THIS project's name mean it works;")
     print("     no team-sync tools means the session was started before this step.")
     print("  3. Then give it a prompt from the web page «Промпти».")
+    print(f"Check any time: team-sync-agent doctor --dir {folder}")
     return 0
+
+
+def git_credential(args):
+    """Git asks for credentials: answer with this identity's token, only for its own server."""
+    asked = dict(line.split("=", 1) for line in sys.stdin.read().splitlines() if "=" in line)
+    if args.operation != "get":
+        return 0
+    with httpx.Client(timeout=20) as http:
+        resolved = direct(http, args)
+    if asked.get("host") and asked["host"] != urlsplit(resolved.url).netloc:
+        return 0
+    print("username=" + re.sub(r"[^A-Za-z0-9._-]+", "-", resolved.actor["name"]))
+    print(f"password={resolved.token}")
+    return 0
+
+
+def doctor(args):
+    folder = Path(args.dir).expanduser().resolve()
+    found = identity.find_marker(folder)
+    expected = found[1] if found else None
+    print(f"Folder: {folder}")
+    if expected:
+        print(f"Recorded project: {expected.get('project_name')} ({expected['project_id']})")
+    else:
+        print("Recorded project: none (run connect in this folder to record it)")
+    bad = 0
+    for host in HOSTS:
+        relative = HOST_FILES[host][0]
+        candidates = [folder / relative, *(parent / relative for parent in folder.parents)]
+        if host == "opencode":
+            base = Path.home() / ".config" / "opencode"
+            candidates += [base / "opencode.json", base / "opencode.jsonc"]
+            if os.environ.get("OPENCODE_CONFIG"):
+                candidates.insert(0, Path(os.environ["OPENCODE_CONFIG"]).expanduser())
+        effective = None
+        for candidate in candidates:
+            try:
+                pins = ACCESS_PIN.findall(candidate.read_text(encoding="utf-8"))
+            except OSError:
+                continue
+            if pins:
+                effective = (candidate, pins[0])
+                break
+        if not effective:
+            print(f"  {host:12} no team-sync config visible: run connect --host {host}")
+            continue
+        config, access = effective
+        try:
+            text = Path(access).expanduser().read_text(encoding="utf-8")
+            project_id = json.loads(text).get("project_id")
+        except (OSError, ValueError, AttributeError):
+            project_id = None
+        where = "this folder" if config == folder / relative else str(config)
+        if project_id is None:
+            bad += 1
+            verdict = "access file missing or unreadable"
+        elif expected and project_id != expected["project_id"]:
+            bad += 1
+            verdict = f"WRONG PROJECT {project_id} (expected {expected['project_id']})"
+        else:
+            verdict = f"ok, project {project_id}"
+        print(f"  {host:12} {verdict}; config: {where}; access file: {access}")
+    if bad:
+        print("Fix: team-sync-agent --access-file <owner.json> connect --host all --dir .")
+    return 1 if bad else 0
 
 
 def workspace(args):

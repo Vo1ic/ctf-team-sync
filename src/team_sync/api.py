@@ -555,6 +555,11 @@ def create_app(settings: Settings | None = None):
     def repo_commit(project_id: s.ID, data: s.RepoWrite, token: Token):
         return core.repo_write(project_id, token, data)
 
+    @app.post("/api/v1/projects/{project_id}/repo/validate")
+    def repo_validate(project_id: s.ID, data: s.RepoWrite, token: Token):
+        """Check files against the repository rules without writing them."""
+        return core.repo_validate(project_id, token, data)
+
     @app.get("/api/v1/projects/{project_id}/repo/tools")
     def repo_tools(project_id: s.ID, token: Token):
         return core.repo_tools(project_id, token)

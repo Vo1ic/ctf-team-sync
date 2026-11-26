@@ -5832,7 +5832,7 @@ const severityTones = {
 };
 const toolStates = {
   verified: ["Перевірено людиною", "green"],
-  unverified: ["Не перевірено", "amber"],
+  unverified: ["Без підтвердження людини", "neutral"],
   changed_since_decision: ["Змінено після рішення", "red"],
   rejected: ["Відхилено", "red"],
 };
@@ -6197,7 +6197,7 @@ function researchPage() {
         : el(
             "p",
             { class: "muted" },
-            "Спільних скриптів ще немає. Агент публікує їх у tools/<назва>/ із manifest.json; запускати автоматично можна лише підтверджені.",
+            "Спільних скриптів ще немає. Агент публікує їх у tools/<назва>/ із manifest.json; підтвердження людини необов’язкове: воно лише знімає потребу читати код перед запуском.",
           ),
     ),
     panel(
