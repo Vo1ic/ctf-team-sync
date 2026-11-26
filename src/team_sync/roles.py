@@ -11,6 +11,9 @@ Preflight (always first):
   other workaround. Tell the human to run
   `team-sync-agent --access-file <access file> connect --host <opencode|claude-code|codex>`
   in your working folder and restart your session, then end your turn.
+- If your prompt names the project and whoami.project.name is a different one, STOP: this
+  session loaded another project's MCP config (look for team-sync entries in parent folders
+  and ~/.config); tell the human, do not work, do not "fix" it yourself.
 - If whoami says you are a human identity (kind != agent), stop and say so: the session
   was configured with the wrong access file.
 - Say your callsign (the name from whoami) in your first message, set it as the terminal
@@ -157,7 +160,8 @@ PRE = (
     "Спершу виклич whoami у MCP team-sync. Якщо такого MCP немає — зупинись, без обхідних "
     "шляхів: скажи мені виконати `team-sync-agent --access-file <файл доступу> connect "
     "--host <opencode|claude-code|codex>` у твоїй робочій теці та перезапустити сесію. "
-    "Інакше назви свій позивний з whoami і "
+    "Якщо project.name у whoami не «{project}» — теж зупинись і скажи мені: сесія підхопила "
+    "конфіг іншого проєкту. Інакше назви свій позивний з whoami і "
 )
 
 PROMPTS = [
@@ -167,9 +171,11 @@ PROMPTS = [
         "who": "Власник CTF, агент у теці репозиторію",
         "prompt": (
             "Підніми Team Sync для CTF «{project}», мій нік {nick}: у теці "
-            'tools/ctf-team-sync виконай `scripts/up.sh "{project}" {nick}`. Агентів не '
-            "запускай і не налаштовуй. Наприкінці дай мені посилання на веб ДОСЛІВНО, "
-            "повним текстом (рядок після «OPEN THE WEB»), і шляхи до файлів. Нічого не комітити."
+            'tools/ctf-team-sync виконай `scripts/up.sh "{project}" {nick} --workdir <нова '
+            "тека саме для цього проєкту> --host <opencode|claude-code|codex>` (спитай мене, "
+            "якщо тека чи агент не названі). Агентів не запускай і не налаштовуй. Наприкінці "
+            "дай мені посилання на веб ДОСЛІВНО, повним текстом (рядок після «OPEN THE WEB»), "
+            "команду `cd <тека> && <агент>` для старту та шляхи до файлів. Нічого не комітити."
         ),
     },
     {

@@ -4,12 +4,24 @@
 # 1) creates .env with random secrets if missing (never printed),
 # 2) picks a free loopback port (or reuses a running Team Sync),
 # 3) starts PostgreSQL + server with docker compose and waits for /health,
-# 4) creates the project, the owner access file and a team invite file.
+# 4) creates the project, the owner access file and a team invite file,
+# 5) with --workdir DIR (--host H, default opencode): writes the MCP config for this
+#    project into DIR and verifies access. One folder = one project: start the agent there.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-NAME="${1:?usage: scripts/quickstart.sh \"CTF name\" OwnerNickname}"
-OWNER="${2:?usage: scripts/quickstart.sh \"CTF name\" OwnerNickname}"
+NAME="${1:?usage: scripts/quickstart.sh \"CTF name\" OwnerNickname [--workdir DIR [--host opencode|claude-code|codex]]}"
+OWNER="${2:?usage: scripts/quickstart.sh \"CTF name\" OwnerNickname [--workdir DIR [--host opencode|claude-code|codex]]}"
+shift 2
+WORKDIR=""
+HOST="opencode"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --workdir) WORKDIR="${2:?--workdir needs a folder}"; shift 2 ;;
+    --host) HOST="${2:?--host needs opencode, claude-code or codex}"; shift 2 ;;
+    *) echo "unknown option: $1" >&2; exit 2 ;;
+  esac
+done
 
 random_hex() { python3 -c 'import secrets; print(secrets.token_hex(32))'; }
 env_value() { grep -E "^$1=" .env 2>/dev/null | tail -1 | cut -d= -f2- || true; }
@@ -102,3 +114,8 @@ echo
 echo "Files: $PWD/$DATA/$SLUG/ (owner.json is you, invite.json is for teammates)"
 echo "Next: open $URL in a browser, connect with owner.json, and give teammates"
 echo "invite.json plus: team-sync-agent --access-file invite.json connect --host <host>"
+if [ -n "$WORKDIR" ]; then
+  echo
+  mkdir -p "$WORKDIR"
+  uv run team-sync-agent --access-file "$DATA/$SLUG/owner.json" connect --host "$HOST" --dir "$WORKDIR"
+fi

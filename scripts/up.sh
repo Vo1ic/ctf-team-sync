@@ -2,6 +2,8 @@
 # Everything for the owner in one command; an agent runs it from a one-line prompt.
 #   scripts/up.sh "CTF Lviv 2026" Vo1ic            server + project + web link (no agents)
 #   scripts/up.sh "CTF Lviv 2026" Vo1ic --agents   also keep agents on call on this machine
+#   scripts/up.sh "HTB Takeoff" Vo1ic --workdir ~/work/takeoff --host opencode
+#                                                  new project + MCP config in that folder
 #   scripts/up.sh --stop "CTF Lviv 2026"           stop this machine's agents
 # Safe to re-run: an existing project and a running runner are reused.
 # No agents are started by default: you choose which ones, in the web or the runner config.
@@ -19,15 +21,25 @@ if [ "${1:-}" = "--stop" ]; then
   exit 0
 fi
 
-NAME="${1:?usage: scripts/up.sh \"CTF name\" OwnerNickname [--agents]}"
-OWNER="${2:?usage: scripts/up.sh \"CTF name\" OwnerNickname [--agents]}"
-AGENTS="${3:-}"
+USAGE='usage: scripts/up.sh "CTF name" OwnerNickname [--agents] [--workdir DIR [--host opencode|claude-code|codex]]'
+NAME="${1:?$USAGE}"
+OWNER="${2:?$USAGE}"
+shift 2
+AGENTS=""
+FORWARD=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --agents) AGENTS="--agents"; shift ;;
+    --workdir|--host) FORWARD+=("$1" "${2:?$1 needs a value}"); shift 2 ;;
+    *) echo "unknown option: $1 ($USAGE)" >&2; exit 2 ;;
+  esac
+done
 command -v uv >/dev/null 2>&1 || {
   echo "uv is required on this machine (https://docs.astral.sh/uv/)" >&2
   exit 2
 }
 
-scripts/quickstart.sh "$NAME" "$OWNER"
+scripts/quickstart.sh "$NAME" "$OWNER" ${FORWARD[@]+"${FORWARD[@]}"}
 DIR="$(data_dir "$(slug "$NAME")")"
 OWNER_FILE="$DIR/owner.json"
 CONFIG="$DIR/runner.toml"

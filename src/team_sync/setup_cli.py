@@ -453,6 +453,38 @@ def install_mcp(host, access_file, folder, name="team-sync"):
     return target, note
 
 
+ACCESS_PIN = re.compile(r"TEAM_SYNC_ACCESS_FILE[\"']?\s*[:=]\s*[\"']([^\"']+)[\"']")
+
+
+def pinned_elsewhere(host, folder, project_id):
+    """team-sync configs, other than the one in `folder`, that a session started there also
+    reads (parent folders, the user-level file, OPENCODE_CONFIG) and that point at another
+    project. These are what silently put an agent into an old project."""
+    relative = HOST_FILES[host][0]
+    folder = Path(folder).expanduser().resolve()
+    candidates = [parent / relative for parent in folder.parents]
+    if host == "opencode":
+        base = Path.home() / ".config" / "opencode"
+        candidates += [base / "opencode.json", base / "opencode.jsonc"]
+        if os.environ.get("OPENCODE_CONFIG"):
+            candidates.append(Path(os.environ["OPENCODE_CONFIG"]).expanduser())
+    found = []
+    for path in candidates:
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        for access in ACCESS_PIN.findall(text):
+            try:
+                other = json.loads(Path(access).expanduser().read_text(encoding="utf-8"))
+                other_id = other.get("project_id")
+            except (OSError, ValueError, AttributeError):
+                other_id = None
+            if other_id != project_id:
+                found.append({"config": str(path), "access_file": access, "project_id": other_id})
+    return found
+
+
 def connect(args):
     path = Path(access_path(args)).expanduser().resolve()
     with httpx.Client(timeout=20) as http:
@@ -462,6 +494,17 @@ def connect(args):
     folder = Path(args.dir).expanduser().resolve()
     print(f"MCP team-sync {note}: {target}")
     print(f"Project: {resolved.project_name}; access file: {path}")
+    for item in pinned_elsewhere(args.host, folder, resolved.project_id):
+        print()
+        print(f"WARNING: {item['config']} also sets up team-sync for this folder, pinned to")
+        print(f"  {item['access_file']}")
+        print(
+            f"  (project {item['project_id'] or 'unreadable or missing file'}, not "
+            f"{resolved.project_id}). A session started here can load it and land in the"
+        )
+        print(
+            "  wrong project. Remove that team-sync entry, or work in a folder outside that tree."
+        )
     print()
     print("The agent reads MCP only when its session STARTS. Now:")
     print(f"  1. Restart the agent in this folder:  cd {folder} && {command_name}")
