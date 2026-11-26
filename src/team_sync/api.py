@@ -1,19 +1,29 @@
 import asyncio
+import base64
+import contextlib
 import hashlib
 import json
 import os
+import re
 import tempfile
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Literal
 
 from fastapi import Depends, FastAPI, Header, Query, Request
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import (
+    FileResponse,
+    JSONResponse,
+    PlainTextResponse,
+    Response,
+    StreamingResponse,
+)
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
 from pydantic import ValidationError
 from starlette.concurrency import run_in_threadpool
 
+from team_sync import repo as git
 from team_sync import roles
 from team_sync import schemas as s
 from team_sync.core import WRITE_ROLES, Core, DomainError
@@ -62,6 +72,21 @@ def credential(
 
 
 Token = Annotated[str, Depends(credential)]
+
+
+def git_token(request: Request):
+    """Token from HTTP Basic (password) or Bearer, as git clients send it."""
+    header = request.headers.get("Authorization", "")
+    scheme, _, value = header.partition(" ")
+    if scheme.lower() == "bearer" and value:
+        return value.strip()
+    if scheme.lower() == "basic" and value:
+        try:
+            decoded = base64.b64decode(value).decode("utf-8")
+        except (ValueError, UnicodeDecodeError):
+            return None
+        return decoded.partition(":")[2] or None
+    return None
 
 
 def create_app(settings: Settings | None = None):
@@ -496,6 +521,95 @@ def create_app(settings: Settings | None = None):
             media_type="application/octet-stream",
             headers={"X-Content-SHA256": artifact["sha256"]},
         )
+
+    # ----- research repository ----------------------------------------------------------
+    @app.get("/api/v1/projects/{project_id}/repo")
+    def repo_info(project_id: s.ID, token: Token):
+        """Head, your pushable branch, layout and limits of the research repository."""
+        return core.repo_info(project_id, token)
+
+    @app.get("/api/v1/projects/{project_id}/repo/tree")
+    def repo_tree(project_id: s.ID, token: Token, path: str = "", recursive: bool = False):
+        return core.repo_tree(project_id, token, path, recursive)
+
+    @app.get("/api/v1/projects/{project_id}/repo/file")
+    def repo_file(project_id: s.ID, token: Token, path: str):
+        return core.repo_read(project_id, token, path)
+
+    @app.get("/api/v1/projects/{project_id}/repo/search")
+    def repo_search(project_id: s.ID, token: Token, q: str, path: str = ""):
+        return core.repo_search(project_id, token, q, path)
+
+    @app.get("/api/v1/projects/{project_id}/repo/history")
+    def repo_history(project_id: s.ID, token: Token, path: str = "", limit: int = 30):
+        return core.repo_history(project_id, token, path, limit)
+
+    @app.get("/api/v1/projects/{project_id}/repo/records")
+    def repo_records(
+        project_id: s.ID, token: Token, kind: str | None = None, status: str | None = None
+    ):
+        """The indexed hypotheses, findings, recon, checks and tools (front-matter)."""
+        return core.repo_records(project_id, token, kind, status)
+
+    @app.post("/api/v1/projects/{project_id}/repo/commit")
+    def repo_commit(project_id: s.ID, data: s.RepoWrite, token: Token):
+        return core.repo_write(project_id, token, data)
+
+    @app.get("/api/v1/projects/{project_id}/repo/tools")
+    def repo_tools(project_id: s.ID, token: Token):
+        return core.repo_tools(project_id, token)
+
+    @app.post("/api/v1/projects/{project_id}/repo/tools/{name}/decision")
+    def repo_tool_decision(project_id: s.ID, name: str, data: s.ToolDecision, token: Token):
+        return core.repo_decide_tool(project_id, token, name, data)
+
+    @app.post("/api/v1/projects/{project_id}/repo/reindex")
+    def repo_reindex(project_id: s.ID, token: Token):
+        return core.repo_reindex(project_id, token)
+
+    @app.api_route(
+        "/git/{project_id}.git/{rest:path}", methods=["GET", "POST"], include_in_schema=False
+    )
+    async def git_http(project_id: str, rest: str, request: Request):
+        """Smart HTTP for git clone/fetch/push. Username: anything; password: your token."""
+        challenge = {"WWW-Authenticate": 'Basic realm="team-sync"'}
+        token = git_token(request)
+        if token is None:
+            return PlainTextResponse("Credentials required", 401, headers=challenge)
+        if not re.fullmatch(
+            r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", project_id
+        ):
+            return PlainTextResponse("Not found", 404)
+        pushing = rest.endswith("git-receive-pack") or "git-receive-pack" in request.url.query
+        try:
+            repo, actor = await run_in_threadpool(
+                core.repo_session, project_id, token, write=pushing
+            )
+        except DomainError as error:
+            code = 401 if error.status == 401 else error.status
+            return PlainTextResponse(error.detail, code, headers=challenge if code == 401 else None)
+        body = await request.body() if request.method == "POST" else b""
+        if len(body) > git.MAX_PUSH_BYTES:
+            return PlainTextResponse("Push is too large", 413)
+        branch = git.slug_branch(actor["name"], actor["id"])
+        status, headers, chunks = await run_in_threadpool(
+            git.http_backend,
+            repo,
+            request.method,
+            rest,
+            request.url.query,
+            request.headers.get("content-type"),
+            request.headers.get("content-encoding"),
+            body,
+            actor,
+            branch,
+        )
+        if rest.endswith("git-receive-pack") and request.method == "POST":
+            payload = b"".join(await run_in_threadpool(list, chunks))
+            with contextlib.suppress(DomainError):
+                await run_in_threadpool(core.repo_sync, project_id, token)
+            return Response(payload, status, headers)
+        return StreamingResponse(chunks, status, headers)
 
     app.mount("/", StaticFiles(directory=Path(__file__).with_name("web"), html=True), name="web")
     return app

@@ -1,9 +1,10 @@
+import re
 from datetime import datetime
 from enum import StrEnum
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 ID = Annotated[
     str, Field(pattern=r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
@@ -46,7 +47,7 @@ class Role(StrEnum):
 class ProjectCreate(Input):
     name: Title
     owner_name: Title
-    profile: Literal["jeopardy", "attack_defense", "custom"] = "jeopardy"
+    profile: Literal["jeopardy", "attack_defense", "custom", "research"] = "jeopardy"
     capabilities: dict[str, bool] = Field(default_factory=lambda: {"flags": True})
     rules: str = Field(default="", max_length=100_000)
 
@@ -240,19 +241,50 @@ Skill = Literal[
 ProfileName = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")]
 
 
-class QuestionAsk(Input):
-    """Ask a stronger expert agent (or a human) a focused question about your work."""
+# A question to an expert must stay abstract: the expert model may sit behind a security
+# filter, and nothing here may carry targets, data, files or flags to it.
+CONCRETE = {
+    "an address or URL": re.compile(
+        r"[a-z][a-z0-9+.-]*://|\b\d{1,3}(?:\.\d{1,3}){3}\b|\b(?:[0-9a-f]{1,4}:){3,7}[0-9a-f]{0,4}\b"
+        r"|\b(?:[a-z0-9-]+\.)+(?:com|net|org|io|dev|ua|ru|de|local|lan|internal|htb|thm|ctf)\b",
+        re.I,
+    ),
+    "an e-mail": re.compile(r"\b[\w.+-]+@[\w-]+"),
+    "a file path": re.compile(r"(?:^|\s)(?:~|\.{1,2})?(?:/[\w.-]+){2,}|\b[A-Za-z]:\\"),
+    "an encoded blob or key": re.compile(r"[A-Za-z0-9+/=_-]{32,}|-----BEGIN"),
+    "a flag": re.compile(r"\b\w{2,12}\{[^}\s]{4,}\}"),
+}
 
-    question: Title = Field(description="One focused question, e.g. 'What is hidden in this PNG?'")
-    details: Body = Field(description="What you see: data, output, where exactly you are stuck")
-    tried: Annotated[str, Field(min_length=20, max_length=100_000, pattern=r"\S")] = Field(
-        description="What you already tested and what happened (required, be concrete)"
+
+def check_abstract(text):
+    for what, pattern in CONCRETE.items():
+        if pattern.search(text):
+            raise ValueError(
+                f"The question contains {what}. Ask a general, educational question about the "
+                "technique or tool (e.g. 'How does nmap -sV detect service versions?') without "
+                "targets, data, files, paths or flags."
+            )
+    return text
+
+
+class QuestionAsk(Input):
+    """Ask an expert (an answer-only model, or a human) one abstract question.
+
+    No details, no output, no files: the expert never sees your target or your data."""
+
+    question: Annotated[str, Field(min_length=10, max_length=500, pattern=r"\S")] = Field(
+        description="One general question about a technique or tool, with no target, data, "
+        "paths, addresses or flags"
     )
     task_id: ID | None = None
     challenge_id: ID | None = None
     skills: list[Skill] = Field(default_factory=lambda: ["general"], min_length=1, max_length=4)
-    artifact_ids: list[ID] = Field(default_factory=list, max_length=10)
     priority: Literal["normal", "urgent"] = "normal"
+
+    @field_validator("question")
+    @classmethod
+    def abstract_only(cls, value):
+        return check_abstract(value)
 
     @model_validator(mode="after")
     def require_scope(self):
@@ -532,7 +564,7 @@ class ResourceEdit(Input):
 
 class ProjectFields(Input):
     name: Title = None
-    profile: Literal["jeopardy", "attack_defense", "custom"] = None
+    profile: Literal["jeopardy", "attack_defense", "custom", "research"] = None
     capabilities: dict[str, bool] = None
     rules: Annotated[str, Field(max_length=100000)] = None
     briefing: Annotated[str, Field(max_length=100000)] = None
@@ -638,3 +670,31 @@ class ActivityFields(Input):
     detail: Annotated[str, Field(max_length=300)] = None
     task_id: ID | None = None
     ttl_seconds: Annotated[int, Field(ge=30, le=600)] = None
+
+
+class RepoChange(Input):
+    path: Annotated[str, Field(min_length=1, max_length=200)]
+    content: Annotated[str, Field(max_length=300_000)] | None = Field(
+        default=None, description="New UTF-8 text; omit with delete=true to remove the file"
+    )
+    delete: bool = False
+    expected_blob: Annotated[str, Field(pattern=r"^[0-9a-f]{40}$")] | None = Field(
+        default=None,
+        description="Blob id you read (repo_read). The change is refused if the file moved on",
+    )
+
+    @model_validator(mode="after")
+    def content_or_delete(self):
+        if self.delete == (self.content is not None):
+            raise ValueError("Give content, or delete=true without content")
+        return self
+
+
+class RepoWrite(Input):
+    message: Annotated[str, Field(min_length=1, max_length=200, pattern=r"\S")]
+    changes: list[RepoChange] = Field(min_length=1, max_length=200)
+
+
+class ToolDecision(Input):
+    decision: Literal["verified", "rejected"]
+    note: Annotated[str, Field(max_length=500)] = ""

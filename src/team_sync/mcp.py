@@ -924,37 +924,32 @@ async def get_dossier(challenge_id: s.ID, ctx: Context, include_graph: bool = Fa
 
 @mcp.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
 async def ask_expert(
-    question: s.Title,
-    details: s.Body,
-    tried: s.Body,
+    question: str,
     idempotency_key: s.CommandKey,
     ctx: Context,
     task_id: s.ID | None = None,
     challenge_id: s.ID | None = None,
     skills: list[s.Skill] | None = None,
-    artifact_ids: list[s.ID] | None = None,
     priority: Literal["normal", "urgent"] = "normal",
 ) -> dict:
-    """Ask a stronger expert agent (or a human) one focused question you cannot solve.
+    """Ask an expert one ABSTRACT question; the expert only answers from knowledge.
 
-    Use it when you are stuck on something outside your strengths: images/vision, hard
-    crypto/math, unusual binaries, unclear output. `tried` must say concretely what you
-    tested. Attach files with artifact_ids (publish_artifact first). Experts are started
-    by their owners' runners; the answer arrives as an urgent inbox message and as a
-    finding on your task. Keep working on other angles meanwhile; at most 5 open
-    questions per participant.
+    The expert never sees your target, data, output or files, and cannot run anything.
+    Strip the context: ask about the technique or tool in general, as in a course
+    ("How does nmap -sV detect service versions?", "What distinguishes a Vigenere cipher
+    from a repeating-key XOR?"). Addresses, URLs, paths, long encoded strings, flags and
+    file attachments are rejected. Apply the answer yourself. The answer arrives as an
+    urgent inbox message and as a finding on your task; at most 5 open questions per
+    participant.
     """
     return await command(
         s.AgentAction(
             operation="question.ask",
             arguments=s.QuestionAsk(
                 question=question,
-                details=details,
-                tried=tried,
                 task_id=task_id,
                 challenge_id=challenge_id,
                 skills=skills or ["general"],
-                artifact_ids=artifact_ids or [],
                 priority=priority,
             ).model_dump(exclude_none=True),
             idempotency_key=idempotency_key,
@@ -1025,6 +1020,77 @@ async def get_role(role: Literal["worker", "expert", "coordinator"]) -> dict:
     from team_sync import roles
 
     return {"role": role, "instructions": roles.instructions(role)}
+
+
+# ----- research repository (projects with profile "research") -----------------------------
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+async def repo_info(ctx: Context) -> dict:
+    """Research repository of this project: head, the branch you may push to, layout, limits.
+
+    Layout: SCOPE.md, RULES.md, README.md and recon/, hypotheses/, checks/, findings/,
+    tools/, report/, notes/, data/. Records are markdown with front-matter. Big files are
+    artifacts plus a small `.ref` JSON pointer (sha256, size). For many files use git:
+    `git clone` the server's git_path with your token as the password, commit, and
+    `git push origin HEAD:refs/heads/<your branch>`; it is promoted to main automatically.
+    """
+    return await get(ctx, "repo")
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+async def repo_tree(ctx: Context, path: str = "", recursive: bool = False) -> dict:
+    """List files/folders of main (path is a top-level folder or a subfolder; empty = root)."""
+    return await get(ctx, "repo/tree", path=path, recursive=recursive)
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+async def repo_read(path: str, ctx: Context) -> dict:
+    """Read one text file from main. Keep `blob`: pass it as expected_blob when you edit."""
+    return await get(ctx, "repo/file", path=path)
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+async def repo_search(query: str, ctx: Context, path: str = "") -> dict:
+    """Case-insensitive text search over main (optionally under one folder). Look here
+    before writing a new script or hypothesis: someone may already have done it."""
+    return await get(ctx, "repo/search", q=query, path=path)
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+async def repo_history(ctx: Context, path: str = "", limit: int = 30) -> dict:
+    """Commits (author, time, message) of the repository or of one path."""
+    return await get(ctx, "repo/history", path=path, limit=limit)
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+async def repo_records(ctx: Context, kind: str | None = None, status: str | None = None) -> dict:
+    """Index of hypotheses/findings/recon/checks/tools parsed from front-matter. Filter by
+    kind (hypothesis, finding, recon, check, tool) and status."""
+    params = {key: value for key, value in {"kind": kind, "status": status}.items() if value}
+    return await get(ctx, "repo/records", **params)
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+async def repo_tools(ctx: Context) -> dict:
+    """Shared scripts in tools/ with their status. Run a tool automatically ONLY when
+    status is "verified" (a person checked this exact content). "unverified",
+    "changed_since_decision" and "rejected" tools must not be run by you."""
+    return await get(ctx, "repo/tools")
+
+
+@mcp.tool(annotations=ToolAnnotations(destructiveHint=False))
+async def repo_write(message: str, changes: list[s.RepoChange], ctx: Context) -> dict:
+    """Commit up to 200 file changes to main in one atomic commit under your name.
+
+    Each change: path + content (UTF-8 text), or path + delete=true. Pass expected_blob
+    (from repo_read) when editing an existing file, so you never overwrite someone's newer
+    work (409 stale_file: read again and merge). Rules: allowed folders only, text only,
+    256 KiB per file, no credentials of this platform, front-matter on hypotheses/,
+    findings/ and recon/ files, tools/<name>/manifest.json for scripts.
+    """
+    payload = s.RepoWrite(message=message, changes=changes).model_dump(mode="json")
+    return await post(ctx, "repo/commit", json=payload)
 
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))

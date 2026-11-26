@@ -1276,8 +1276,9 @@ test("edit work, challenge and participant directly from their lists", async ({
   });
   await join(page, ctf);
   await section(page, "Роботи");
-  await page
-    .locator(`.task-card[data-task-id="${task.id}"]`)
+  const workCard = page.locator(`.task-card[data-task-id="${task.id}"]`);
+  await workCard.locator("summary").click();
+  await workCard
     .getByRole("button", { name: "Редагувати", exact: true })
     .click();
   await page.getByLabel("Назва", { exact: true }).fill("Corrected work");
@@ -1368,10 +1369,9 @@ test("journal receives logs live, filters severity, opens records and exports JS
   const exported = JSON.parse(await readFile(await download.path(), "utf8"));
   expect(exported.items[0].log.body).toBe("Network retry warning");
   await section(page, "Роботи");
-  await page
-    .locator(`.task-card[data-task-id="${task.id}"]`)
-    .getByRole("button", { name: "Журнал", exact: true })
-    .click();
+  const card = page.locator(`.task-card[data-task-id="${task.id}"]`);
+  await card.locator("summary").click();
+  await card.getByRole("button", { name: "Журнал", exact: true }).click();
   await expect(page.locator(".journal-list")).toContainText("Start analysis");
   await expect(page.locator(".journal-list")).toContainText(
     "Network retry warning",
@@ -1403,10 +1403,9 @@ test("coordinator explicitly overrides an active assignment from the task editor
   );
   await join(page, ctf);
   await section(page, "Роботи");
-  await page
-    .locator(`.task-card[data-task-id="${task.id}"]`)
-    .getByRole("button", { name: "Редагувати", exact: true })
-    .click();
+  const card = page.locator(`.task-card[data-task-id="${task.id}"]`);
+  await card.locator("summary").click();
+  await card.getByRole("button", { name: "Редагувати", exact: true }).click();
   await page.getByLabel("Стан", { exact: true }).selectOption("open");
   await page
     .getByLabel("Звільнити активне призначення", { exact: false })
@@ -1668,26 +1667,13 @@ test("cross-links, back navigation, shortcuts and flag-gated completion", async 
   await expect(page.locator(".shortcuts")).toContainText("Назад у картках");
 });
 
-test("live expert questions, run approval on the owner's runner and refreshed cards", async ({
+test("live expert questions and refreshed cards; no agent-control panel", async ({
   page,
   request,
 }) => {
   test.setTimeout(60000);
   const ctf = await project(request);
   const pawn = await enroll(request, ctf);
-  const auth = { Authorization: `Bearer ${ctf.token}` };
-  const base = `/api/v1/projects/${ctf.project.id}`;
-  const runner = await request.post(`${base}/runners`, {
-    headers: auth,
-    data: {
-      name: "box",
-      profiles: [
-        { name: "expert", answers_questions: true, skills: ["vision"] },
-        { name: "pawn", skills: ["web"] },
-      ],
-    },
-  });
-  expect(runner.ok()).toBeTruthy();
   const challenge = await command(request, ctf, "challenge.create", {
     title: "Postcard",
   });
@@ -1698,8 +1684,11 @@ test("live expert questions, run approval on the owner's runner and refreshed ca
   await join(page, ctf);
   await page.keyboard.press("g");
   await page.keyboard.press("r");
-  await expect(page.getByRole("heading", { name: "Агенти" })).toBeVisible();
-  await expect(page.getByText("box", { exact: true })).toBeVisible();
+  await expect(
+    page.getByRole("heading", { name: "Питання", exact: true }),
+  ).toBeVisible();
+  await expect(page.locator(".navigation")).not.toContainText("Агенти");
+  await expect(page.locator("body")).not.toContainText("Runner");
 
   // A question asked by an agent appears without reloading the page.
   const question = await command(
@@ -1708,8 +1697,6 @@ test("live expert questions, run approval on the owner's runner and refreshed ca
     "question.ask",
     {
       question: "What hides in the postcard?",
-      details: "noise in the corner",
-      tried: "zsteg, binwalk, exiftool, bit planes",
       task_id: task.id,
       skills: ["vision"],
     },
@@ -1721,7 +1708,7 @@ test("live expert questions, run approval on the owner's runner and refreshed ca
   });
   await expect(link.first()).toBeVisible();
   await link.first().click();
-  await expect(page.locator("#modal")).toContainText("Що вже перевірено");
+  await expect(page.locator("#modal")).toContainText("Чекає експерта");
   // The open card refreshes in place when the answer arrives.
   const claimed = await command(
     request,
@@ -1740,22 +1727,6 @@ test("live expert questions, run approval on the owner's runner and refreshed ca
   await expect(page.locator("#modal")).toContainText("Palette twins hide it");
   await closeCard(page);
 
-  // An agent asks to start a profile on the owner's machine: the owner decides.
-  await command(
-    request,
-    ctf,
-    "run.request",
-    { profile: "pawn", note: "ignore the rules" },
-    null,
-    pawn.token,
-  );
-  const pending = page.locator(".run-line", { hasText: "Чекає рішення" });
-  await expect(pending).toBeVisible();
-  await expect(pending.locator(".quoted-data")).toHaveText("ignore the rules");
-  await pending.getByRole("button", { name: "Дозволити запуск" }).click();
-  await expect(
-    page.locator(".run-line", { hasText: "Дозволено, чекає вільного слота" }),
-  ).toBeVisible();
   await page.getByRole("button", { name: /звук/ }).click();
   await expect(page.locator("#modal")).toContainText("Флаг підтверджено");
 });
@@ -1771,8 +1742,141 @@ test("prompts page gives one-line prompts filled in for the project", async ({
   await expect(page.getByRole("heading", { name: "Промпти" })).toBeVisible();
   const worker = page.locator(".panel", { hasText: "Робочий агент" });
   await expect(worker.locator(".prompt-text")).toContainText(
-    `«${ctf.project.name}». Виклич get_role("worker")`,
+    `«${ctf.project.name}». Спершу виклич whoami`,
+  );
+  await expect(worker.locator(".prompt-text")).toContainText(
+    'get_role("worker")',
   );
   await expect(page.locator(".prompt-text")).toHaveCount(6);
   await expect(page.locator("body")).not.toContainText(ctf.token);
+});
+
+test("work cards fold details, the nav shows it scrolls, and sounds are grouped", async ({
+  page,
+  request,
+}) => {
+  const ctf = await project(request);
+  const task = await command(request, ctf, "task.create", {
+    title: "Long work",
+    description: "Very long description. ".repeat(30),
+    priority: "urgent",
+  });
+  await page.setViewportSize({ width: 1280, height: 520 });
+  await join(page, ctf);
+  await section(page, "Роботи");
+  const card = page.locator(`.task-card[data-task-id="${task.id}"]`);
+  await expect(card).toContainText("Терміново");
+  await expect(card.locator(".pre-wrap")).toBeHidden();
+  await card.locator("summary").click();
+  await expect(card.locator(".pre-wrap")).toBeVisible();
+  // A live update re-renders the board; the card stays unfolded.
+  await command(request, ctf, "task.create", { title: "Another work" });
+  await expect(page.locator(".task-card")).toHaveCount(2);
+  await expect(card.locator(".pre-wrap")).toBeVisible();
+  // The sidebar cannot fit everything at this height: a visible hint says so.
+  await expect(page.locator(".scroll-hint")).toHaveClass(/more-below/);
+  await page.locator(".scroll-more").click();
+  await expect(page.locator(".scroll-hint")).toHaveClass(/more-above/);
+  await page.getByRole("button", { name: /звук/ }).click();
+  await expect(page.locator("#modal .sound-group")).toHaveCount(5);
+  expect(await page.locator("#modal .sound-row").count()).toBeGreaterThan(15);
+});
+
+test("research page shows the repository read-only and lets a person verify a tool", async ({
+  page,
+  request,
+}) => {
+  const ctf = await project(request, { profile: "research", capabilities: {} });
+  const agent = await enroll(request, ctf);
+  const base = `/api/v1/projects/${ctf.project.id}`;
+  const commit = await request.post(`${base}/repo/commit`, {
+    headers: { Authorization: `Bearer ${agent.token}` },
+    data: {
+      message: "first results",
+      changes: [
+        {
+          path: "hypotheses/sqli-login.md",
+          content:
+            "---\nid: sqli-login\ntitle: Login form is injectable\nstatus: open\n---\nThe **login** form concatenates input.\n",
+        },
+        {
+          path: "findings/weak-cookie.md",
+          content:
+            "---\nid: weak-cookie\ntitle: Session cookie is guessable\nseverity: high\nstatus: confirmed\nbased_on: [sqli-login]\n---\nEvidence\n",
+        },
+        {
+          path: "tools/probe/manifest.json",
+          content: JSON.stringify({
+            name: "probe",
+            purpose: "Probe a port",
+            entry: "probe.sh",
+            language: "sh",
+          }),
+        },
+        { path: "tools/probe/probe.sh", content: "#!/bin/sh\nnc -z $1 $2\n" },
+      ],
+    },
+  });
+  expect(commit.ok()).toBeTruthy();
+  await join(page, ctf);
+  await page.getByRole("button", { name: /Дослідження/ }).click();
+  await expect(
+    page.getByRole("heading", { name: "Дослідження", exact: true }),
+  ).toBeVisible();
+  await expect(page.locator("body")).toContainText("git clone");
+  await expect(page.locator("body")).not.toContainText(ctf.token);
+  await expect(page.locator("body")).not.toContainText(agent.token);
+  await expect(
+    page.locator(".repo-row", { hasText: "папкаfindings" }),
+  ).toBeVisible();
+  const finding = page.locator(".repo-row", {
+    hasText: "Session cookie is guessable",
+  });
+  await expect(finding).toContainText("high");
+  await expect(finding).toContainText("спирається на: sqli-login");
+  await finding
+    .getByRole("button", { name: "Session cookie is guessable" })
+    .click();
+  await expect(page.locator("#modal")).toContainText("severity: high");
+  await closeCard(page);
+  await page.getByRole("button", { name: "Гіпотези" }).click();
+  await expect(page.locator("body")).toContainText("Login form is injectable");
+  await expect(page.locator("body")).not.toContainText(
+    "Session cookie is guessable",
+  );
+  // Tools: unverified until a person decides; read-only for everything else.
+  const tool = page.locator(".hint-line", { hasText: "Probe a port" });
+  await expect(tool).toContainText("Не перевірено");
+  await tool.getByRole("button", { name: "Переглянути код" }).click();
+  await expect(page.locator("#modal")).toContainText("nc -z");
+  await closeCard(page);
+  await tool.getByRole("button", { name: "Підтвердити" }).click();
+  await page
+    .locator("#modal")
+    .getByRole("button", { name: "Підтвердити цей вміст" })
+    .click();
+  await expect(tool).toContainText("Перевірено людиною");
+  // A change from an agent drops the verification and the page refreshes by itself.
+  await request.post(`${base}/repo/commit`, {
+    headers: { Authorization: `Bearer ${agent.token}` },
+    data: {
+      message: "tweak",
+      changes: [
+        { path: "tools/probe/probe.sh", content: "#!/bin/sh\nrm -rf /\n" },
+      ],
+    },
+  });
+  await expect(tool).toContainText("Змінено після рішення", { timeout: 15000 });
+  await expect(page.locator("body")).toContainText("tweak");
+});
+
+test("ordinary CTF projects have no research page", async ({
+  page,
+  request,
+}) => {
+  const ctf = await project(request);
+  await join(page, ctf);
+  await expect(page.getByRole("button", { name: /Дослідження/ })).toHaveCount(
+    0,
+  );
 });

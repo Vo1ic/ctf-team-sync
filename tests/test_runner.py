@@ -110,9 +110,7 @@ def test_runner_answers_question_with_its_own_identity(tmp_path, live_server, pr
         project,
         "question.ask",
         {
-            "question": "What is hidden in this PNG?",
-            "details": "IDAT is oversized",
-            "tried": "zsteg, binwalk, exiftool, all bit planes",
+            "question": "What can hide in an oversized PNG IDAT chunk?",
             "task_id": task["id"],
             "skills": ["vision"],
         },
@@ -344,3 +342,82 @@ def test_detect_never_picks_a_paid_model_by_itself(monkeypatch):
     assert runner.detect_profiles()[0] == ""
     text = runner.detect_profiles(pawn_model="opencode-go/deepseek-v4.1-flash")[0]
     assert "opencode-go/deepseek-v4.1-flash" in text
+
+
+def test_opencode_runs_are_locked_down_unless_the_profile_opts_in(
+    tmp_path, live_server, project_live
+):
+    restricted = json.loads(runner.agent_mcp_config("opencode", "/x/access.json"))["permission"]
+    assert restricted["external_directory"] == "deny" and restricted["webfetch"] == "deny"
+    assert restricted["bash"] == {"*": "deny", "printf *": "allow"}
+    full = json.loads(runner.agent_mcp_config("opencode", "/x/access.json", shell="full"))
+    assert full["permission"] == {"external_directory": "deny"}
+    # Other hosts are not affected by the opencode permission block.
+    assert "permission" not in json.loads(runner.agent_mcp_config("claude-code", "/x/a.json"))
+    with pytest.raises(runner.ConfigError, match="shell must be"):
+        write_config(
+            tmp_path,
+            owner_access(tmp_path, live_server, project_live),
+            bad={"command": ["true"], "shell": "yolo"},
+        )
+
+
+def test_hourly_budget_survives_restart_and_workers_leave_a_free_slot(
+    tmp_path, live_server, project_live
+):
+    config = write_config(
+        tmp_path,
+        owner_access(tmp_path, live_server, project_live),
+        pawn={"command": ["true"], "works_tasks": True, "max_runs_per_hour": 1},
+    )
+    assert config.reserve_slots == 1  # max_parallel = 2 keeps one slot for explicit requests
+    box = runner.Runner(config)
+    box.runner = {"id": "r"}
+    assert box.rate_ok(config.profiles["pawn"])
+    box.starts["pawn"].append(time.time())
+    box.starts_file.write_text(json.dumps({"pawn": list(box.starts["pawn"])}), encoding="utf-8")
+    assert not runner.Runner(config).rate_ok(config.profiles["pawn"])  # restarted runner
+
+    calls = []
+    box.command = lambda *args, **kwargs: calls.append(args)
+    box.starts.clear()
+    tasks = [{"id": "t1"}, {"id": "t2"}]
+    box.pick_tasks(tasks)
+    assert len(calls) == 1  # the second slot stays free for questions and manual runs
+    box.queued = 0
+    calls.clear()
+    box.config.reserve_slots = 0
+    box.pick_tasks(tasks)
+    assert len(calls) == 2
+
+
+def test_detect_can_put_the_expert_on_codex(monkeypatch):
+    monkeypatch.setattr(runner.shutil, "which", lambda name: f"/x/{name}")
+    monkeypatch.setattr(runner, "opencode_models", lambda: [])
+    text, summary = runner.detect_profiles(expert_model="gpt-6.1-sol", expert_host="codex")
+    assert any(line.startswith("expert") and "codex" in line for line in summary)
+    command = runner.codex_command("gpt-6.1-sol")
+    assert command[:2] == ["codex", "exec"] and "--ignore-user-config" in command
+    assert 'mcp_servers.team-sync.default_tools_approval_mode="approve"' in command
+    assert command[-1] == "{prompt}"
+    assert "default_tools_approval_mode" in text and "gpt-6.1-sol" in text
+    assert "-m" not in runner.codex_command(None)
+
+
+def test_expert_profiles_are_answer_only(tmp_path, live_server, project_live, monkeypatch):
+    config = write_config(
+        tmp_path,
+        owner_access(tmp_path, live_server, project_live),
+        expert={"command": ["true"], "answers_questions": True},
+        pawn={"command": ["true"], "works_tasks": True},
+    )
+    assert config.profiles["expert"].shell == "none"
+    assert config.profiles["pawn"].shell == "restricted"
+    permission = runner.opencode_permission("none")
+    assert permission["bash"] == "deny" and permission["edit"] == "deny"
+    monkeypatch.setattr(runner.shutil, "which", lambda name: f"/x/{name}")
+    monkeypatch.setattr(runner, "opencode_models", lambda: [])
+    text, _ = runner.detect_profiles(expert_host="claude")
+    assert 'allowedTools", "mcp__team-sync"' in text and "disallowedTools" in text
+    text, _ = runner.detect_profiles(expert_host="codex")
+    assert '"read-only"' in text

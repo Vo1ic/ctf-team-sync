@@ -76,24 +76,29 @@ EOF
 
 PUBLIC_URL="${TEAM_SYNC_PUBLIC_URL:-$URL}"
 SLUG="$(python3 -c 'import re,sys; s=re.sub(r"[^0-9A-Za-z\u0400-\u04ff]+","-",sys.argv[1]).strip("-").lower(); print(s[:60] or "item")' "$NAME")"
-if [ -f ".team-sync/$SLUG/owner.json" ] && command -v uv >/dev/null 2>&1 \
-  && uv run team-sync-agent --access-file ".team-sync/$SLUG/owner.json" whoami >/dev/null 2>&1; then
+# New projects keep their files in the visible ./team-sync-access/; an existing
+# ./.team-sync/<slug>/ (older versions) is still found and reused.
+DATA="team-sync-access"
+[ -f ".team-sync/$SLUG/owner.json" ] && DATA=".team-sync"
+if [ -f "$DATA/$SLUG/owner.json" ] && command -v uv >/dev/null 2>&1 \
+  && uv run team-sync-agent --access-file "$DATA/$SLUG/owner.json" whoami >/dev/null 2>&1; then
   # Safe to re-run (also by an agent): the existing project is kept, never duplicated.
-  echo "project already exists: .team-sync/$SLUG/owner.json"
+  echo "project already exists: $PWD/$DATA/$SLUG/owner.json"
 elif command -v uv >/dev/null 2>&1; then
   uv run team-sync-agent init-project --url "$URL" --public-url "$PUBLIC_URL" \
-    --name "$NAME" --owner "$OWNER" --out .team-sync --env-file .env
+    --name "$NAME" --owner "$OWNER" --out "$DATA" --env-file .env
 else
   # No uv on this host (typical server): run the CLI inside the server container.
   docker compose exec -T server sh -c 'rm -rf /tmp/team-sync-init'
   docker compose exec -T server uv run --no-sync team-sync-agent init-project \
     --url http://127.0.0.1:8000 --public-url "$PUBLIC_URL" \
     --name "$NAME" --owner "$OWNER" --out /tmp/team-sync-init
-  mkdir -p .team-sync && chmod 700 .team-sync
-  docker compose cp server:/tmp/team-sync-init/. .team-sync/
+  mkdir -p "$DATA" && chmod 700 "$DATA"
+  docker compose cp server:/tmp/team-sync-init/. "$DATA/"
   docker compose exec -T server sh -c 'rm -rf /tmp/team-sync-init'
-  chmod -R go-rwx .team-sync
+  chmod -R go-rwx "$DATA"
 fi
 echo
+echo "Files: $PWD/$DATA/$SLUG/ (owner.json is you, invite.json is for teammates)"
 echo "Next: open $URL in a browser, connect with owner.json, and give teammates"
-echo "invite.json plus: team-sync-agent --access-file invite.json mcp-config --host <host>"
+echo "invite.json plus: team-sync-agent --access-file invite.json connect --host <host>"

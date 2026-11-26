@@ -18,6 +18,7 @@ from team_sync.fleet import FleetOperations
 from team_sync.graph import GraphOperations
 from team_sync.journal import JournalOperations
 from team_sync.onboarding import OnboardingOperations
+from team_sync.repo_ops import RepoOperations
 from team_sync.review import ReviewOperations
 from team_sync.settings import Settings
 from team_sync.workflows import WorkflowOperations, actor_records
@@ -34,6 +35,7 @@ class Core(
     GraphOperations,
     ReviewOperations,
     FleetOperations,
+    RepoOperations,
 ):
     def __init__(self, settings: Settings):
         self.settings = settings

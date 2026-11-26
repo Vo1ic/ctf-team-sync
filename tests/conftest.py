@@ -42,7 +42,14 @@ def database_url():
 
 @pytest.fixture
 def app(database_url, tmp_path):
-    return create_app(Settings(database_url, "test-bootstrap-secret", tmp_path / "artifacts"))
+    return create_app(
+        Settings(
+            database_url,
+            "test-bootstrap-secret",
+            tmp_path / "artifacts",
+            repo_dir=tmp_path / "repos",
+        )
+    )
 
 
 @pytest.fixture

@@ -577,3 +577,53 @@ class Run(Scoped, Base):
     output_tail: Mapped[str] = mapped_column(Text, default="", server_default="")
     agent_name: Mapped[str] = mapped_column(String(200), default="", server_default="")
     version: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
+
+
+class RepoState(Base):
+    """Head of a project's research repository (the repository itself is on disk)."""
+
+    __tablename__ = "repo_states"
+    __table_args__ = (ForeignKeyConstraint(["project_id"], ["projects.id"]),)
+    project_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    head: Mapped[str] = mapped_column(String(40))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class RepoRecord(Scoped, Base):
+    """Index of one repository file (parsed front-matter); rebuilt from git, never the source."""
+
+    __tablename__ = "repo_records"
+    __table_args__ = scoped_constraints(
+        "repo_records",
+        UniqueConstraint("project_id", "path"),
+        Index("ix_repo_records_kind", "project_id", "kind"),
+    )
+    path: Mapped[str] = mapped_column(String(200))
+    kind: Mapped[str] = mapped_column(String(16))
+    record_id: Mapped[str] = mapped_column(String(64), default="", server_default="")
+    title: Mapped[str] = mapped_column(String(200), default="", server_default="")
+    status: Mapped[str] = mapped_column(String(32), default="", server_default="")
+    severity: Mapped[str] = mapped_column(String(16), default="", server_default="")
+    based_on: Mapped[list] = mapped_column(JSON, default=list)
+    refutes: Mapped[list] = mapped_column(JSON, default=list)
+    author_id: Mapped[str | None] = mapped_column(String(36))
+    commit: Mapped[str] = mapped_column(String(40), default="", server_default="")
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class RepoTool(Scoped, Base):
+    """A human decision about a shared script, pinned to the git tree id it was made on."""
+
+    __tablename__ = "repo_tools"
+    __table_args__ = scoped_constraints(
+        "repo_tools",
+        reference("decided_by_id", "actors"),
+        UniqueConstraint("project_id", "name"),
+        CheckConstraint("status IN ('verified','rejected')", name="repo_tool_status"),
+    )
+    name: Mapped[str] = mapped_column(String(64))
+    tree: Mapped[str] = mapped_column(String(40))
+    status: Mapped[str] = mapped_column(String(16))
+    decided_by_id: Mapped[str] = mapped_column(String(36))
+    note: Mapped[str] = mapped_column(Text, default="", server_default="")
+    decided_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)

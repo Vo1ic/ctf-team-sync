@@ -766,30 +766,14 @@
   },
   "question.ask": {
     "additionalProperties": false,
-    "description": "Ask a stronger expert agent (or a human) a focused question about your work.",
+    "description": "Ask an expert (an answer-only model, or a human) one abstract question.\n\nNo details, no output, no files: the expert never sees your target or your data.",
     "properties": {
       "question": {
-        "description": "One focused question, e.g. 'What is hidden in this PNG?'",
-        "maxLength": 200,
-        "minLength": 1,
+        "description": "One general question about a technique or tool, with no target, data, paths, addresses or flags",
+        "maxLength": 500,
+        "minLength": 10,
         "pattern": "\\S",
         "title": "Question",
-        "type": "string"
-      },
-      "details": {
-        "description": "What you see: data, output, where exactly you are stuck",
-        "maxLength": 100000,
-        "minLength": 1,
-        "pattern": "\\S",
-        "title": "Details",
-        "type": "string"
-      },
-      "tried": {
-        "description": "What you already tested and what happened (required, be concrete)",
-        "maxLength": 100000,
-        "minLength": 20,
-        "pattern": "\\S",
-        "title": "Tried",
         "type": "string"
       },
       "task_id": {
@@ -840,15 +824,6 @@
         "title": "Skills",
         "type": "array"
       },
-      "artifact_ids": {
-        "items": {
-          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
-          "type": "string"
-        },
-        "maxItems": 10,
-        "title": "Artifact Ids",
-        "type": "array"
-      },
       "priority": {
         "default": "normal",
         "enum": [
@@ -860,9 +835,7 @@
       }
     },
     "required": [
-      "question",
-      "details",
-      "tried"
+      "question"
     ],
     "title": "QuestionAsk",
     "type": "object"

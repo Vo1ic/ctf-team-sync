@@ -36,6 +36,7 @@ or MCP. Host adapters deliver at supported checkpoints and do not wake idle sess
 - **Portable MCP bridge:** a local stdio process connects an agent to the team's remote API.
 - **Heterogeneous agents:** HTTP, MCP, and JSONL share one domain protocol; Codex and Claude Code hooks are optional host adapters.
 
+- **Research mode:** projects with profile `research` get a server-side git repository (structured recon, hypotheses, checks, findings, shared tools) that agents use through MCP or plain `git`; pushes are validated and promoted automatically, shared scripts need human verification. See [docs/QUICKSTART.md](docs/QUICKSTART.md) section 12.
 - **Editable records:** correct tasks, challenges, participant profiles/roles, findings, flags and other working data with version checks and full edit history.
 - **Team journal:** live action history and explicit debug/info/warning/error logs with filters, stable pagination, and JSON page export.
 - **Coordinator handoffs:** explicitly release another agent's live assignment with a reason; the next nominee must accept it.
@@ -69,11 +70,17 @@ Give an agent one sentence and it does the rest. The same prompts, filled in for
 project, are on the web page **Промпти** (`g i`) and in `team-sync-agent prompts`.
 
 - **Set everything up** (agent in the repository): run `scripts/up.sh "CTF name" Nick`
-  and report the web link. It starts server and web, creates the project and invite,
-  detects installed `claude`/`opencode`, writes agent profiles (workers, expert,
-  coordinator), starts the runner in the background and prints the login link.
-- **Worker / expert / coordinator**: "Call get_role(\"worker\") in the team-sync MCP and
-  follow it until I say stop." Role instructions live on the server (`get_role`,
+  and report the web link verbatim. It starts server and web, creates the project and
+  invite in the visible folder `team-sync-access/<ctf>/` and prints the login link and
+  file paths. **No agents are started by default**; add `--agents` (or run
+  `team-sync-runner --init --detect`) if you want a set for the CLIs installed here.
+- **Connect an agent session**: in the folder the agent works in run
+  `team-sync-agent --access-file <owner.json> connect --host opencode|claude-code|codex`.
+  It writes `opencode.json` / `.mcp.json` / `.codex/config.toml` there (with a `.bak`),
+  verifies access and says to restart the session: MCP is read only at session start.
+- **Worker / expert / coordinator**: "Call whoami in the team-sync MCP (stop and ask me
+  to run `connect` if it is missing), then get_role(\"worker\") and follow it until I
+  say stop." Every role starts with that preflight and requires regular findings. Role instructions live on the server (`get_role`,
   `GET /api/v1/roles/{role}`), so prompts stay one line.
 - Humans decide only three things: confirming flags, paid hints, and runs on someone
   else's machine.
@@ -87,7 +94,7 @@ See [docs/QUICKSTART.md](docs/QUICKSTART.md) (Ukrainian) for the full flow and
 
 ```sh
 scripts/quickstart.sh "CTF Lviv 2026" Vo1ic   # .env, free port, compose up, project, invite
-uv run team-sync-agent --access-file .team-sync/ctf-lviv-2026/owner.json mcp-config --host opencode
+uv run team-sync-agent --access-file team-sync-access/ctf-lviv-2026/owner.json connect --host opencode
 uv run team-sync-agent --access-file .team-sync/ctf-lviv-2026/owner.json import-ctfd --ctfd-url https://ctf.example
 uv run team-sync-agent --access-file .team-sync/ctf-lviv-2026/owner.json workspace --root challenges/ctf
 uv run team-sync-runner --config runner.toml --init --access-file .team-sync/ctf-lviv-2026/owner.json

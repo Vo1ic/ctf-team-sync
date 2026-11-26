@@ -81,6 +81,15 @@ def add_parsers(commands):
     config.add_argument("--host", choices=HOSTS, required=True)
     config.add_argument("--name", default="team-sync", help="MCP server name in the host")
 
+    connect = commands.add_parser(
+        "connect",
+        help="Write the MCP config for a host into a working folder, verify access, "
+        "and say how to start the session",
+    )
+    connect.add_argument("--host", choices=HOSTS, required=True)
+    connect.add_argument("--dir", default=".", help="Folder the agent will be started in")
+    connect.add_argument("--name", default="team-sync", help="MCP server name in the host")
+
     workspace = commands.add_parser(
         "workspace", help="Create <root>/CTF.md and <root>/<category>/<challenge>/CHALLENGE.md"
     )
@@ -130,6 +139,7 @@ COMMANDS = {
     "join",
     "whoami",
     "mcp-config",
+    "connect",
     "workspace",
     "import-ctfd",
     "run",
@@ -145,6 +155,7 @@ def run(args):
         "join": join,
         "whoami": whoami,
         "mcp-config": mcp_config,
+        "connect": connect,
         "workspace": workspace,
         "import-ctfd": import_ctfd,
         "run": run_experiment,
@@ -391,6 +402,72 @@ def mcp_config(args):
     path = access_path(args)
     print(f"# {config_hint(args.host)}")
     print(render_mcp_config(args.host, path, args.name))
+    return 0
+
+
+HOST_FILES = {
+    "opencode": ("opencode.json", "opencode", "opencode"),
+    "claude-code": (".mcp.json", "claude", "claude"),
+    "codex": (".codex/config.toml", "codex", "codex"),
+}
+
+
+def install_mcp(host, access_file, folder, name="team-sync"):
+    """Merge the team-sync server into the host's config file in the folder the agent is
+    started in (where the host reads it by itself). Returns (file, note)."""
+    relative, _, _ = HOST_FILES[host]
+    target = Path(folder).expanduser().resolve() / relative
+    rendered = render_mcp_config(host, access_file, name)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    existing = target.read_text(encoding="utf-8") if target.exists() else ""
+    if host == "codex":
+        header = f"[mcp_servers.{name.replace('-', '_')}]"
+        if header in existing:
+            return target, "already configured (left as it is; check its path)"
+        text = (existing.rstrip() + "\n\n" if existing.strip() else "") + rendered
+        note = "appended"
+    else:
+        try:
+            current = json.loads(existing) if existing.strip() else {}
+        except ValueError:
+            raise identity.IdentityError(
+                "config_unreadable",
+                f"{target} is not valid JSON",
+                "Fix or move it, then run connect again (nothing was changed).",
+            ) from None
+        section = "mcp" if host == "opencode" else "mcpServers"
+        wanted = json.loads(rendered)[section][name]
+        if current.get(section, {}).get(name) == wanted:
+            return target, "already configured"
+        current.setdefault(section, {})[name] = wanted
+        if host == "opencode":
+            current.setdefault("$schema", "https://opencode.ai/config.json")
+        text = json.dumps(current, indent=2) + "\n"
+        note = "updated" if existing.strip() else "created"
+    if existing.strip():
+        target.with_name(target.name + ".bak").write_text(existing, encoding="utf-8")
+    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(text)
+    os.chmod(target, 0o600)
+    return target, note
+
+
+def connect(args):
+    path = Path(access_path(args)).expanduser().resolve()
+    with httpx.Client(timeout=20) as http:
+        resolved = direct(http, args)
+    target, note = install_mcp(args.host, path, args.dir, args.name)
+    _, command_name, _ = HOST_FILES[args.host]
+    folder = Path(args.dir).expanduser().resolve()
+    print(f"MCP team-sync {note}: {target}")
+    print(f"Project: {resolved.project_name}; access file: {path}")
+    print()
+    print("The agent reads MCP only when its session STARTS. Now:")
+    print(f"  1. Restart the agent in this folder:  cd {folder} && {command_name}")
+    print("  2. Ask it first: «виклич whoami». A callsign in the answer means it works;")
+    print("     no team-sync tools means the session was started before this step.")
+    print("  3. Then give it a prompt from the web page «Промпти».")
     return 0
 
 

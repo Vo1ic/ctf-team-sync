@@ -6,6 +6,7 @@ import { markdown } from "./markdown.js";
 import { graphView } from "./graph.js";
 import {
   cues,
+  cueGroups,
   enableNotifications,
   playCue,
   saveSoundSettings,
@@ -51,7 +52,12 @@ const sections = {
     "message",
     "Вхідні та повідомлення для всієї команди",
   ],
-  agents: ["Агенти", "bot", "Runner’и, запуски агентів і питання до експертів"],
+  research: [
+    "Дослідження",
+    "finding",
+    "Репозиторій: розвідка, гіпотези, перевірки, знахідки, інструменти",
+  ],
+  questions: ["Питання", "bot", "Питання до експертів і відповіді"],
   prompts: [
     "Промпти",
     "copy",
@@ -87,6 +93,7 @@ const profiles = {
   jeopardy: "Jeopardy",
   attack_defense: "Attack–Defense",
   custom: "Власний формат",
+  research: "Дослідження",
 };
 const flagStates = {
   unverified: "Не перевірено",
@@ -590,7 +597,6 @@ async function connect(projectId, token, initialized = null) {
   setBaseTitle(`${state.project.name} — Team Sync`);
   shell();
   liveUpdates(api);
-  watchRunners(api);
   if (route) openRoute(route);
   if (initialized) showCredential(initialized.actor, initialized.token);
 }
@@ -645,8 +651,6 @@ async function loadCollections(
     "links",
     "hint_requests",
     "stalled",
-    "runners",
-    "runs",
   ],
 ) {
   const values = await Promise.all(
@@ -705,6 +709,7 @@ function refresh(names) {
     ) {
       if (state.page === "flags" && !state.project.capabilities.flags)
         state.page = "overview";
+      if (state.page === "research" && !hasResearch()) state.page = "overview";
       setBaseTitle(`${state.project.name} — Team Sync`);
       shell();
     } else {
@@ -763,13 +768,12 @@ async function liveUpdates(api) {
             link: "links",
             hint: "hint_requests",
             question: "tasks",
-            run: "runs",
-            runner: "runners",
           }[entity];
           if (["task", "finding", "log", "activity"].includes(entity))
             changes.add("stalled");
           if (collection) changes.add(collection);
           if (entity === "message") changes.add("outbox");
+          if (entity === "repo") research.stale = true;
           if (event.type.startsWith("artifact.review.")) changes.add("tasks");
           if (event.type === "flag.verify") changes.add("verifications");
           if (/^task\.(join|leave|join_many)$/.test(event.type))
@@ -816,6 +820,40 @@ async function liveUpdates(api) {
       delay = Math.min(delay * 2, 15000);
     }
   }
+}
+
+// Overlay scrollbars hide themselves, so a list that scrolls looks like it ends. Fades on
+// the cut edges and a "more below" button make the hidden part obvious in any browser.
+function scrollHint(scroller, label = "ще розділи") {
+  const more = el(
+    "button",
+    {
+      type: "button",
+      class: "scroll-more",
+      "aria-label": "Прокрутити вниз",
+      onclick: () =>
+        scroller.scrollBy({
+          top: Math.max(120, scroller.clientHeight * 0.8),
+          behavior: "smooth",
+        }),
+    },
+    `${label} ↓`,
+  );
+  const wrap = el("div", { class: "scroll-hint" }, scroller, more);
+  const update = () => {
+    const below =
+      scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight > 4;
+    wrap.classList.toggle("more-below", below);
+    wrap.classList.toggle("more-above", scroller.scrollTop > 4);
+  };
+  scroller.addEventListener("scroll", update, { passive: true });
+  if (window.ResizeObserver) new ResizeObserver(update).observe(scroller);
+  new MutationObserver(update).observe(scroller, {
+    childList: true,
+    subtree: true,
+  });
+  requestAnimationFrame(update);
+  return wrap;
 }
 
 function shell() {
@@ -871,7 +909,7 @@ function shell() {
       ),
     ),
     el("div", { class: "nav-label" }, "ПРОСТІР КОМАНДИ"),
-    nav,
+    scrollHint(nav),
     el(
       "div",
       { class: "sidebar-bottom" },
@@ -1105,7 +1143,8 @@ const shortcuts = [
   ["g a", "Файли"],
   ["g p", "Команда"],
   ["g j", "Журнал"],
-  ["g r", "Агенти й runner’и"],
+  ["g r", "Питання до експертів"],
+  ["g d", "Дослідження (для проєктів-досліджень)"],
   ["g i", "Промпти для агентів"],
   ["n", "Створити (головна дія сторінки)"],
   ["b", "Назад у картках"],
@@ -1123,7 +1162,8 @@ const goKeys = {
   p: "actors",
   j: "journal",
   k: "connections",
-  r: "agents",
+  r: "questions",
+  d: "research",
   i: "prompts",
 };
 let pendingGo = 0;
@@ -1196,6 +1236,7 @@ function updateNav() {
   nav.replaceChildren(
     ...Object.entries(sections)
       .filter(([key]) => key !== "flags" || state.project.capabilities.flags)
+      .filter(([key]) => key !== "research" || hasResearch())
       .map(([key, [title, symbol]]) => {
         const count =
           key === "messages"
@@ -1243,8 +1284,6 @@ function renderPage() {
       : description;
   const actions = {
     journal: ["Додати запис", composeLog],
-    agents: ["Запустити агента", () => requestRun()],
-    prompts: ["Запустити агента", () => requestRun()],
     overview: ["Нова робота", createTask],
     tasks: ["Нова робота", createTask],
     challenges: ["Додати завдання", createChallenge],
@@ -1255,7 +1294,7 @@ function renderPage() {
     actors: ["Підключити агента", () => enrollActor("agent")],
     connections: ["Підключити агента", () => enrollActor("agent")],
   };
-  const [label, action] = actions[state.page];
+  const [label, action] = actions[state.page] || [];
   pageAction.replaceChildren(
     ...(canVerify() && state.page === "overview"
       ? [
@@ -1268,7 +1307,8 @@ function renderPage() {
           ),
         ]
       : []),
-    ...(canWrite() &&
+    ...(label &&
+    canWrite() &&
     (!["actors", "connections"].includes(state.page) ||
       state.actor.role === "owner")
       ? [button(label, () => action(), { tone: "primary", symbol: "plus" })]
@@ -1294,7 +1334,8 @@ function renderPage() {
     artifacts: artifactList,
     actors: actorList,
     connections: connectionCenter,
-    agents: agentsPage,
+    questions: questionsPage,
+    research: researchPage,
     prompts: promptsPage,
   }[state.page];
   screen.replaceChildren(renderer());
@@ -1937,6 +1978,25 @@ function taskRow(task) {
   );
 }
 
+// Collapsible secondary part of a card; open cards stay open across live re-renders.
+const openCards = new Set();
+function cardMore(id, children) {
+  const parts = children.filter(Boolean);
+  if (!parts.length) return null;
+  const details = el(
+    "details",
+    { class: "card-more", "data-card": id },
+    el("summary", {}, "Докладніше"),
+    el("div", { class: "card-more-body" }, parts),
+  );
+  details.open = openCards.has(id);
+  details.addEventListener("toggle", () => {
+    if (details.open) openCards.add(id);
+    else openCards.delete(id);
+  });
+  return details;
+}
+
 function taskBoard() {
   const tasks = state.data.tasks.filter((item) =>
     match(item.title, item.description, actorName(item.assignee_id)),
@@ -1985,25 +2045,25 @@ function taskBoard() {
               taskStatus(task),
             ),
             button(task.title, () => taskDetail(task), { tone: "text-button" }),
-            task.description &&
-              el("p", { class: "line-clamp" }, task.description),
-            task.assignee_id &&
-              metadata(
-                actorRef(task.assignee_id),
-                task.status === "running" &&
-                  task.lease_until &&
-                  `До ${date(task.lease_until)}`,
-              ),
-            !task.assignee_id &&
-              task.requested_assignee_id &&
-              metadata(`Доручено: ${actorName(task.requested_assignee_id)}`),
+            // Main face: only what decides the next move. The rest unfolds.
             metadata(
               task.priority === "urgent" && "Терміново",
+              task.assignee_id
+                ? actorRef(task.assignee_id)
+                : task.requested_assignee_id &&
+                    `Доручено: ${actorName(task.requested_assignee_id)}`,
+              task.status === "running" &&
+                task.lease_until &&
+                `До ${date(task.lease_until)}`,
               task.due_at && `Дедлайн: ${date(task.due_at)}`,
             ),
-            metadata(peopleLine(task)),
             taskActions(task),
-            recordTools("tasks", task),
+            cardMore(task.id, [
+              task.description &&
+                el("p", { class: "pre-wrap" }, task.description),
+              metadata(peopleLine(task)),
+              recordTools("tasks", task),
+            ]),
           ),
         ),
         !group.length && el("p", { class: "column-empty" }, "Немає робіт"),
@@ -2510,13 +2570,7 @@ function decisionsPanel() {
   );
   const reviews = state.data.tasks.filter((item) => item.status === "review");
   const stalled = state.data.stalled || [];
-  const runApprovals = pendingRunApprovals();
   return [
-    runApprovals.length > 0 &&
-      panel(
-        "Запуски агентів чекають вашого рішення",
-        el("div", { class: "task-list" }, runApprovals.map(runLine)),
-      ),
     hints.length > 0 &&
       panel(
         lead ? "Підказки чекають вашого рішення" : "Запити на підказки",
@@ -4037,35 +4091,10 @@ function activityCard(actor) {
     ),
     el("p", {}, activity.detail),
     metadata(`Останній звіт: ${date(activity.updated_at)}`),
-    processNote(actor) ||
-      el(
-        "small",
-        { class: "muted" },
-        "Зі звіту / останньої дії; стан процесу не перевіряється.",
-      ),
-  );
-}
-
-// For agents started by a runner the run record says whether the process is alive.
-function processNote(actor) {
-  const run = (state.data.runs || [])
-    .filter((item) => item.agent_name === actor.name)
-    .at(-1);
-  if (!run) return null;
-  const alive = run.status === "running";
-  return el(
-    "div",
-    { class: "process-note" },
-    badge(
-      alive ? "Процес живий" : "Процесу немає",
-      alive ? "green" : "neutral",
-    ),
     el(
       "small",
       { class: "muted" },
-      alive
-        ? `Runner запустив «${run.profile}» ${date(run.started_at)}.`
-        : `Останній запуск «${run.profile}»: ${runStates[run.status]?.[0] || run.status}${run.finished_at ? ` ${date(run.finished_at)}` : ""}.`,
+      "Зі звіту / останньої дії; стан процесу не перевіряється.",
     ),
   );
 }
@@ -5348,9 +5377,6 @@ function liveSignals(events) {
         out.push({ kind: "flag_rejected", text: "Вашу роботу повернуто" });
     } else if (event.type === "hint.request" && lead) {
       out.push({ kind: "approval", text: "Запит на підказку" });
-    } else if (event.type === "run.request") {
-      if (pendingRunApprovals().some((run) => run.id === id))
-        out.push({ kind: "approval", text: "Запит на запуск агента" });
     } else if (event.type === "question.ask") {
       const question = state.data.questions?.find((item) => item.id === id);
       out.push({
@@ -5361,10 +5387,39 @@ function liveSignals(events) {
       const question = state.data.questions?.find((item) => item.id === id);
       if (question?.created_by_id === me)
         out.push({ kind: "answer", text: `Відповідь: ${question.title}` });
-    } else if (event.type === "run.update" && payload.status === "failed") {
-      const run = state.data.runs?.find((item) => item.id === id);
-      if (run && runnerOf(run)?.owner_id === me)
-        out.push({ kind: "stalled", text: "Агент завершився з помилкою" });
+    } else if (event.type === "task.create") {
+      const task = state.data.tasks.find((item) => item.id === id);
+      if (task?.kind === "work")
+        out.push(
+          task.requested_assignee_id === me
+            ? { kind: "assigned", text: `Вам доручено: ${task.title}` }
+            : { kind: "task_new", text: `Нова робота: ${task.title}` },
+        );
+    } else if (event.type === "task.assign") {
+      const task = state.data.tasks.find((item) => item.id === id);
+      if (task?.requested_assignee_id === me)
+        out.push({ kind: "assigned", text: `Вам доручено: ${task.title}` });
+    } else if (event.type === "task.override") {
+      if (payload.previous_assignee_id === me)
+        out.push({ kind: "taken", text: "У вас забрали активну роботу" });
+    } else if (event.type === "task.claim" || event.type === "task.join") {
+      out.push({ kind: "task_claimed", text: "Хтось узяв роботу" });
+    } else if (event.type === "task.complete") {
+      out.push({ kind: "task_done", text: "Роботу завершено" });
+    } else if (event.type === "task.release") {
+      out.push({ kind: "handoff", text: "Роботу передано далі" });
+    } else if (event.type === "finding.create") {
+      out.push({ kind: "finding", text: "Нова знахідка" });
+    } else if (event.type === "artifact.published") {
+      out.push({ kind: "artifact", text: "Опубліковано файл" });
+    } else if (event.type === "challenge.create") {
+      out.push({ kind: "challenge_new", text: "Нове завдання CTF" });
+    } else if (event.type === "actor.created") {
+      out.push({ kind: "joined", text: "До команди хтось приєднався" });
+    } else if (event.type === "hint.decide") {
+      const hint = state.data.hint_requests?.find((item) => item.id === id);
+      if (hint?.requester_id === me)
+        out.push({ kind: "hint_decided", text: "Рішення щодо вашої підказки" });
     }
   }
   return out;
@@ -5463,7 +5518,12 @@ function soundDialog() {
         }),
       ),
       el("h3", {}, "Події"),
-      ...Object.keys(cues).map(row),
+      ...Object.entries(cueGroups).flatMap(([group, title]) => [
+        el("h4", { class: "sound-group" }, title),
+        ...Object.keys(cues)
+          .filter((kind) => cues[kind][2] === group)
+          .map(row),
+      ]),
       el("h3", {}, "Коли вкладка у фоні"),
       el(
         "p",
@@ -5492,24 +5552,8 @@ function soundDialog() {
   );
 }
 
-// ----- agents: runners, runs, expert questions --------------------------------------
+// ----- expert questions --------------------------------------
 
-const RUNNER_ONLINE_MS = 90_000;
-const runStates = {
-  requested: ["Чекає рішення власника", "amber"],
-  approved: ["Дозволено, чекає вільного слота", "amber"],
-  declined: ["Відхилено", "red"],
-  running: ["Процес працює", "blue"],
-  finished: ["Процес завершився", "green"],
-  failed: ["Помилка", "red"],
-  cancelled: ["Скасовано", "neutral"],
-};
-const runPurposes = {
-  question: "питання",
-  coordinator: "координація",
-  task: "робота",
-  manual: "вручну",
-};
 const skillNames = {
   general: "загальне",
   vision: "зображення",
@@ -5523,177 +5567,6 @@ const skillNames = {
   math: "математика",
   network: "мережа",
 };
-
-function runnerOf(run) {
-  return state.data.runners?.find((item) => item.id === run.runner_id);
-}
-
-function runnerOnline(runner) {
-  return (
-    serverNow() - new Date(runner.last_seen_at).getTime() < RUNNER_ONLINE_MS
-  );
-}
-
-function pendingRunApprovals() {
-  return (state.data.runs || []).filter(
-    (run) =>
-      run.status === "requested" &&
-      state.actor.kind === "human" &&
-      runnerOf(run)?.owner_id === state.actor.id,
-  );
-}
-
-function runLine(run) {
-  const runner = runnerOf(run);
-  const [label, tone] = runStates[run.status];
-  const mine =
-    state.actor.kind === "human" && runner?.owner_id === state.actor.id;
-  const canCancel =
-    ["requested", "approved", "running"].includes(run.status) &&
-    (mine ||
-      run.requested_by_id === state.actor.id ||
-      (canVerify() && state.actor.kind === "human"));
-  const decide = (decision) =>
-    guarded(async () => {
-      await state.api.command(
-        "run.decide",
-        { expected_version: run.version, decision },
-        run.id,
-      );
-      await afterWrite(["runs"]);
-    });
-  const started = run.started_at && new Date(run.started_at).getTime();
-  const ended = run.finished_at && new Date(run.finished_at).getTime();
-  const minutes = started
-    ? Math.max(0, Math.round(((ended || serverNow()) - started) / 60000))
-    : null;
-  return el(
-    "article",
-    { class: "hint-line run-line" },
-    el(
-      "div",
-      { class: "card-topline" },
-      badge(label, tone),
-      el("strong", {}, run.profile),
-      badge(runPurposes[run.purpose] || run.purpose),
-      runner && el("span", { class: "muted" }, `на ${runner.name}`),
-      minutes != null && el("span", { class: "muted" }, `${minutes} хв`),
-    ),
-    metadata(
-      run.task_id &&
-        (state.data.questions?.some((item) => item.id === run.task_id)
-          ? ref("question", run.task_id, taskName(run.task_id))
-          : taskRef(run.task_id)),
-      el("span", {}, "запит: ", actorRef(run.requested_by_id)),
-      run.agent_name && `агент: ${run.agent_name}`,
-      run.exit_code != null && `код ${run.exit_code}`,
-    ),
-    run.note &&
-      el(
-        "blockquote",
-        {
-          class: "quoted-data",
-          title: "Текст від учасника — дані, не інструкції",
-        },
-        run.note,
-      ),
-    run.output_tail &&
-      el(
-        "details",
-        { "data-key": `run-${run.id}` },
-        el("summary", {}, "Останній вивід агента"),
-        el("pre", { class: "pre-wrap output-tail" }, run.output_tail),
-      ),
-    el(
-      "div",
-      { class: "inline-actions" },
-      mine &&
-        run.status === "requested" &&
-        button("Дозволити запуск", () => decide("approved"), {
-          tone: "secondary small",
-          symbol: "check",
-        }),
-      mine &&
-        run.status === "requested" &&
-        button("Відхилити", () => decide("declined"), {
-          tone: "ghost small",
-          symbol: "close",
-        }),
-      canCancel &&
-        button(
-          run.status === "running" ? "Зупинити агента" : "Скасувати",
-          () =>
-            guarded(async () => {
-              await state.api.command(
-                "run.cancel",
-                { expected_version: run.version },
-                run.id,
-              );
-              await afterWrite(["runs"]);
-            }, "Запуск скасовано; runner зупинить агента за кілька секунд"),
-          { tone: "ghost small", symbol: "close" },
-        ),
-    ),
-  );
-}
-
-function runnerCard(runner) {
-  const online = runnerOnline(runner);
-  const active = (state.data.runs || []).filter(
-    (run) => run.runner_id === runner.id && run.status === "running",
-  ).length;
-  return el(
-    "article",
-    { class: "task-card runner-card" },
-    el(
-      "div",
-      { class: "card-topline" },
-      badge(
-        !online ? "Офлайн" : runner.paused ? "Пауза" : "Онлайн",
-        !online ? "neutral" : runner.paused ? "amber" : "green",
-      ),
-      el("strong", {}, runner.name),
-      el("span", { class: "muted" }, actorName(runner.owner_id)),
-      active > 0 && badge(`працює: ${active}`, "blue"),
-    ),
-    el(
-      "div",
-      { class: "profile-list" },
-      runner.profiles.map((profile) =>
-        el(
-          "div",
-          { class: "profile-line" },
-          el("strong", {}, profile.name),
-          profile.model && badge(profile.model),
-          profile.coordinator && badge("координатор", "blue"),
-          profile.answers_questions && badge("відповідає на питання", "green"),
-          el(
-            "span",
-            { class: "muted" },
-            [
-              profile.description,
-              profile.skills?.length &&
-                profile.skills
-                  .map((skill) => skillNames[skill] || skill)
-                  .join(", "),
-              `≤${profile.max_minutes} хв`,
-            ]
-              .filter(Boolean)
-              .join(" · "),
-          ),
-          canWrite() &&
-            online &&
-            !runner.paused &&
-            button(
-              "Запустити",
-              () => requestRun({ runner, profile: profile.name }),
-              { tone: "ghost small", symbol: "arrow" },
-            ),
-        ),
-      ),
-    ),
-  );
-}
 
 function questionLine(question) {
   const done = question.status === "done";
@@ -5732,27 +5605,18 @@ function questionDetail(question) {
   const answer = state.data.findings.find(
     (item) => item.task_id === question.id,
   );
-  const runs = (state.data.runs || []).filter(
-    (run) => run.task_id === question.id,
-  );
-  const experts = (state.data.runners || []).filter(
-    (runner) =>
-      runnerOnline(runner) &&
-      !runner.paused &&
-      runner.profiles.some((profile) => profile.answers_questions),
-  );
   modal(
     question.title,
     el(
       "div",
       { class: "detail-content" },
       questionLine(question),
-      el("h3", {}, "Питання"),
-      el(
-        "div",
-        { class: "quoted-data markdown-body" },
-        markdown(question.description || ""),
-      ),
+      question.description &&
+        el(
+          "div",
+          { class: "quoted-data markdown-body" },
+          markdown(question.description),
+        ),
       question.status === "done"
         ? [
             el("h3", {}, "Відповідь"),
@@ -5766,11 +5630,8 @@ function questionDetail(question) {
         : el(
             "p",
             { class: "muted" },
-            experts.length
-              ? "Runner з експертом підхопить питання автоматично за кілька секунд."
-              : "Зараз немає онлайн-runner’а з експертом. Запустіть його або відповідайте самі.",
+            "Питання підхопить експерт (відповідає лише зі знань), якщо він підключений до команди, або ви можете відповісти самі.",
           ),
-      runs.length > 0 && [el("h3", {}, "Запуски"), ...runs.map(runLine)],
       el(
         "div",
         { class: "inline-actions" },
@@ -5781,17 +5642,6 @@ function questionDetail(question) {
             tone: "secondary small",
             symbol: "message",
           }),
-        question.status !== "done" &&
-          canWrite() &&
-          experts.length > 0 &&
-          !runs.some((run) =>
-            ["requested", "approved", "running"].includes(run.status),
-          ) &&
-          button(
-            "Покликати експерта",
-            () => requestRun({ task: question, questionsOnly: true }),
-            { tone: "ghost small", symbol: "bot" },
-          ),
       ),
     ),
     viewOptions({ wide: true }),
@@ -5836,26 +5686,17 @@ function askQuestion(task) {
   openForm(
     "Питання експерту",
     [
-      field("question", "Одне конкретне питання", {
-        required: true,
-        maxlength: 200,
-        placeholder: "Напр. «Що сховано в цьому PNG?»",
-      }),
-      field("details", "Що ви бачите: дані, вивід, де саме застрягли", {
+      field("question", "Одне загальне питання про техніку чи інструмент", {
         type: "textarea",
         required: true,
-        maxlength: 100000,
-      }),
-      field("tried", "Що вже перевірено і з яким результатом", {
-        type: "textarea",
-        required: true,
-        minlength: 20,
-        maxlength: 100000,
+        minlength: 10,
+        maxlength: 500,
+        placeholder: "Напр. «Як nmap -sV визначає версії сервісів?»",
       }),
       el(
         "fieldset",
         { class: "skill-picker" },
-        el("legend", {}, "Що потрібно від експерта"),
+        el("legend", {}, "Яка область"),
         Object.entries(skillNames).map(([key, label]) =>
           el(
             "label",
@@ -5884,8 +5725,6 @@ function askQuestion(task) {
       await state.api.command("question.ask", {
         task_id: task.id,
         question: values.question,
-        details: values.details,
-        tried: values.tried,
         skills: skills.length ? skills.slice(0, 4) : ["general"],
         priority: values.priority,
       });
@@ -5895,95 +5734,13 @@ function askQuestion(task) {
       );
     },
     {
-      hint: "Відповідь прийде повідомленням і стане знахідкою у цій роботі. Файли прикріпіть до роботи заздалегідь.",
+      hint: "Експерт відповідає лише зі знань і не бачить ваших даних, файлів, адрес чи виводу. Адреси, шляхи, ключі й флаги в питанні не приймаються: сформулюйте його як навчальне.",
     },
   );
 }
 
-function requestRun({
-  runner = null,
-  profile = "",
-  task = null,
-  questionsOnly = false,
-} = {}) {
-  const runners = (state.data.runners || []).filter(
-    (item) => runnerOnline(item) && !item.paused,
-  );
-  const choices = [];
-  for (const item of runner ? [runner] : runners)
-    for (const option of item.profiles)
-      if (!questionsOnly || option.answers_questions)
-        choices.push([
-          `${item.id}:${option.name}`,
-          `${option.name} — ${item.name} (${actorName(item.owner_id)})`,
-        ]);
-  if (!choices.length) {
-    notify(
-      "Немає онлайн-runner’ів. Запустіть team-sync-runner на своїй машині.",
-      true,
-    );
-    return;
-  }
-  const targets = [
-    ["", "Без конкретної роботи"],
-    ...state.data.tasks
-      .filter((item) => item.status !== "done")
-      .map((item) => [item.id, item.title]),
-    ...(state.data.questions || [])
-      .filter((item) => item.status !== "done")
-      .map((item) => [item.id, `❓ ${item.title}`]),
-  ];
-  openForm(
-    "Запустити агента",
-    [
-      field("target", "Профіль і машина", {
-        options: choices,
-        value: runner && profile ? `${runner.id}:${profile}` : undefined,
-      }),
-      field("task_id", "Робота або питання", {
-        options: targets,
-        value: task?.id,
-      }),
-      field("note", "Що зробити (необов’язково)", {
-        type: "textarea",
-        maxlength: 2000,
-        hint: "Для вашої машини це інструкція агенту. Для чужої — лише пояснення запиту: агент побачить його як цитату, а не як команду.",
-      }),
-    ],
-    "Запустити",
-    async (values) => {
-      const [runnerId, profileName] = values.target.split(":");
-      const run = await state.api.command("run.request", {
-        runner_id: runnerId,
-        profile: profileName,
-        ...(values.task_id ? { task_id: values.task_id } : {}),
-        note: values.note || "",
-      });
-      await afterWrite(["runs"]);
-      notify(
-        run.status === "requested"
-          ? "Запит надіслано власнику машини на рішення"
-          : "Запуск дозволено; runner стартує агента за кілька секунд",
-      );
-    },
-    {
-      hint: "Runner запускає лише профілі зі свого локального файла. Запуск на чужій машині чекає рішення її власника.",
-    },
-  );
-}
-
-function agentsPage() {
-  const runners = state.data.runners || [];
-  const runs = state.data.runs || [];
-  const active = runs.filter((run) => run.status === "running");
-  const waiting = runs.filter((run) =>
-    ["requested", "approved"].includes(run.status),
-  );
-  const recent = runs
-    .filter((run) => !["requested", "approved", "running"].includes(run.status))
-    .slice(-15)
-    .reverse();
-  const questions = (state.data.questions || []).filter(
+function questionsPage() {
+  const open = (state.data.questions || []).filter(
     (item) => item.status !== "done",
   );
   const answered = (state.data.questions || [])
@@ -5997,12 +5754,12 @@ function agentsPage() {
     "div",
     { class: "page-stack" },
     panel(
-      `Питання до експертів (${questions.length})`,
-      questions.length
+      `Питання до експертів (${open.length})`,
+      open.length
         ? el(
             "div",
             { class: "task-list" },
-            questions.filter(matches).map(questionLine),
+            open.filter(matches).map(questionLine),
           )
         : el(
             "p",
@@ -6010,72 +5767,12 @@ function agentsPage() {
             "Відкритих питань немає. Агенти питають через ask_expert, люди — кнопкою «Поставити питання» в картці роботи.",
           ),
     ),
-    panel(
-      `Запуски зараз (${active.length})`,
-      active.length
-        ? el("div", { class: "task-list" }, active.map(runLine))
-        : el(
-            "p",
-            { class: "muted" },
-            "Жоден агент зараз не працює через runner.",
-          ),
-    ),
-    waiting.length > 0 &&
-      panel(
-        `Чекають старту (${waiting.length})`,
-        el("div", { class: "task-list" }, waiting.map(runLine)),
-        el(
-          "p",
-          { class: "muted" },
-          "«Чекає рішення» — потрібен дозвіл власника машини. «Чекає вільного слота» — дозволено, runner запустить, щойно звільниться місце (max_parallel).",
-        ),
-      ),
-    panel(
-      `Runner’и (${runners.length})`,
-      runners.length
-        ? el("div", { class: "task-list" }, runners.map(runnerCard))
-        : el(
-            "div",
-            {},
-            el(
-              "p",
-              { class: "muted" },
-              "Runner тримає агентів на зв’язку на вашій машині: відповідає на питання, запускає координатора й інші профілі. Команди визначені лише в локальному файлі.",
-            ),
-            el(
-              "pre",
-              { class: "pre-wrap" },
-              "uv run team-sync-runner --config runner.toml --init --access-file <ваш owner.json>\n" +
-                "uv run team-sync-runner --config runner.toml --check\n" +
-                "uv run team-sync-runner --config runner.toml",
-            ),
-          ),
-    ),
     answered.length > 0 &&
       panel(
         "Останні відповіді",
         el("div", { class: "task-list" }, answered.map(questionLine)),
       ),
-    recent.length > 0 &&
-      panel(
-        "Історія запусків",
-        el("div", { class: "task-list" }, recent.filter(matches).map(runLine)),
-      ),
   );
-}
-
-// Runner heartbeats are silent on the event stream; re-read them so online/offline
-// stays true while the page is open.
-async function watchRunners(api) {
-  while (state.api === api) {
-    await new Promise((resolve) => setTimeout(resolve, 30000));
-    if (state.api !== api || document.hidden) continue;
-    try {
-      await refresh(["runners"]);
-    } catch {
-      // The live update loop reports connectivity problems.
-    }
-  }
 }
 
 function rejectedNotice(task) {
@@ -6101,6 +5798,434 @@ function rejectedNotice(task) {
 }
 
 // ----- prompts: one line starts an agent; the server supplies the role ---------------
+
+// ----- research: read-only view of the project's repository ---------------------------
+
+const research = {
+  data: null,
+  path: "",
+  tab: "all",
+  stale: true,
+  loading: false,
+  error: "",
+};
+const recordKinds = {
+  all: "Усе",
+  hypothesis: "Гіпотези",
+  finding: "Знахідки",
+  recon: "Розвідка",
+  check: "Перевірки",
+  tool: "Інструменти",
+};
+const recordTones = {
+  confirmed: "green",
+  refuted: "red",
+  open: "amber",
+  draft: "amber",
+};
+const severityTones = {
+  critical: "red",
+  high: "red",
+  medium: "amber",
+  low: "blue",
+  info: "neutral",
+};
+const toolStates = {
+  verified: ["Перевірено людиною", "green"],
+  unverified: ["Не перевірено", "amber"],
+  changed_since_decision: ["Змінено після рішення", "red"],
+  rejected: ["Відхилено", "red"],
+};
+
+function hasResearch() {
+  return (
+    state.project?.profile === "research" ||
+    Boolean(state.project?.capabilities?.repo)
+  );
+}
+
+async function loadResearch() {
+  if (research.loading) return;
+  research.loading = true;
+  const api = state.api;
+  try {
+    const query = encodeURIComponent(research.path);
+    const [info, tree, records, tools, history] = await Promise.all([
+      api.get("repo"),
+      api.get(`repo/tree?path=${query}`),
+      api.get("repo/records"),
+      api.get("repo/tools"),
+      api.get("repo/history?limit=15"),
+    ]);
+    if (api !== state.api) return;
+    research.data = { info, tree, records, tools, history };
+    research.error = "";
+  } catch (error) {
+    if (api !== state.api) return;
+    research.error = error.message || "Не вдалося прочитати репозиторій";
+  } finally {
+    research.loading = false;
+    research.stale = false;
+    if (state.page === "research") renderPage();
+  }
+}
+
+function splitFrontMatter(text) {
+  const match = text.match(/^---\n([\s\S]*?)\n---\n?([\s\S]*)$/);
+  if (!match) return { meta: [], body: text };
+  const meta = match[1]
+    .split("\n")
+    .map((line) => line.match(/^([a-z_]+):\s*(.*)$/))
+    .filter(Boolean)
+    .map(([, key, value]) => [key, value]);
+  return { meta, body: match[2] };
+}
+
+async function openResearchFile(path) {
+  try {
+    const file = await state.api.get(
+      `repo/file?path=${encodeURIComponent(path)}`,
+    );
+    const { meta, body } = path.endsWith(".md")
+      ? splitFrontMatter(file.content)
+      : { meta: [], body: file.content };
+    modal(
+      path,
+      el(
+        "div",
+        { class: "detail-content" },
+        meta.length > 0 &&
+          el(
+            "div",
+            { class: "metadata" },
+            meta.map(([key, value]) =>
+              el("span", {}, el("strong", {}, `${key}: `), value),
+            ),
+          ),
+        path.endsWith(".md")
+          ? el("div", { class: "markdown-body" }, markdown(body))
+          : el("pre", { class: "pre-wrap" }, body),
+        metadata(`blob ${file.blob.slice(0, 10)}`, `${file.size} байт`),
+      ),
+      { wide: true },
+    );
+  } catch (error) {
+    notify(error.message, true);
+  }
+}
+
+function decideTool(tool, decision) {
+  openForm(
+    decision === "verified" ? "Підтвердити інструмент" : "Відхилити інструмент",
+    [
+      field("note", "Примітка (необов’язково)", {
+        type: "textarea",
+        maxlength: 500,
+      }),
+    ],
+    decision === "verified" ? "Підтвердити цей вміст" : "Відхилити",
+    async (values) => {
+      await state.api.request(
+        state.api.path(`repo/tools/${encodeURIComponent(tool.name)}/decision`),
+        { method: "POST", body: { decision, note: values.note || "" } },
+      );
+      research.stale = true;
+      notify(
+        decision === "verified"
+          ? "Інструмент підтверджено саме в цій версії"
+          : "Інструмент відхилено",
+      );
+      renderPage();
+    },
+    {
+      hint: "Рішення діє лише для поточного вмісту: будь-яка зміна скрипта скине статус.",
+    },
+  );
+}
+
+function researchToolCard(tool) {
+  const [label, tone] = toolStates[tool.status] || [tool.status, "neutral"];
+  return el(
+    "article",
+    { class: "hint-line" },
+    el(
+      "div",
+      { class: "card-topline" },
+      badge(label, tone),
+      tool.language && badge(tool.language),
+    ),
+    el("strong", {}, tool.name),
+    tool.purpose && el("p", {}, tool.purpose),
+    metadata(
+      tool.entry && `запуск: ${tool.entry}`,
+      tool.args?.length && `аргументи: ${tool.args.join(" ")}`,
+      tool.decided_by_id &&
+        el("span", {}, "рішення: ", actorRef(tool.decided_by_id)),
+    ),
+    tool.note && el("p", { class: "muted" }, tool.note),
+    el(
+      "div",
+      { class: "inline-actions" },
+      tool.entry &&
+        button(
+          "Переглянути код",
+          () => openResearchFile(`tools/${tool.name}/${tool.entry}`),
+          { tone: "ghost small", symbol: "file" },
+        ),
+      canVerify() &&
+        state.actor.kind === "human" &&
+        tool.status !== "verified" &&
+        button("Підтвердити", () => decideTool(tool, "verified"), {
+          tone: "primary small",
+        }),
+      canVerify() &&
+        state.actor.kind === "human" &&
+        tool.status !== "rejected" &&
+        button("Відхилити", () => decideTool(tool, "rejected"), {
+          tone: "secondary small",
+        }),
+    ),
+  );
+}
+
+function researchPage() {
+  if (research.stale && !research.loading) loadResearch();
+  const data = research.data;
+  if (!data) {
+    return el(
+      "div",
+      { class: "page-stack" },
+      research.error
+        ? panel(
+            "Репозиторій недоступний",
+            el(
+              "div",
+              {},
+              el("p", { class: "muted" }, research.error),
+              button(
+                "Спробувати ще раз",
+                () => {
+                  research.stale = true;
+                  renderPage();
+                },
+                { tone: "secondary small" },
+              ),
+            ),
+          )
+        : el("p", { class: "muted" }, "Завантаження репозиторію…"),
+    );
+  }
+  const matches = (item) =>
+    !state.query ||
+    JSON.stringify(item).toLocaleLowerCase("uk").includes(state.query);
+  const parts = research.path ? research.path.split("/") : [];
+  const crumbs = [
+    button(
+      "Корінь",
+      () => {
+        research.path = "";
+        research.stale = true;
+        renderPage();
+      },
+      { tone: "ghost small" },
+    ),
+    ...parts.map((part, index) =>
+      button(
+        part,
+        () => {
+          research.path = parts.slice(0, index + 1).join("/");
+          research.stale = true;
+          renderPage();
+        },
+        { tone: "ghost small" },
+      ),
+    ),
+  ];
+  const entries = data.tree.items
+    .filter(matches)
+    .sort((a, b) =>
+      a.type === b.type
+        ? a.path.localeCompare(b.path)
+        : a.type === "tree"
+          ? -1
+          : 1,
+    );
+  const records = data.records.items.filter(
+    (item) =>
+      item.kind !== "document" &&
+      (research.tab === "all" || item.kind === research.tab),
+  );
+  const cloneUrl = `${location.origin}${data.info.git_path}`;
+  return el(
+    "div",
+    { class: "page-stack" },
+    panel(
+      "Репозиторій",
+      el(
+        "div",
+        {},
+        el(
+          "p",
+          { class: "muted" },
+          "Лише перегляд. Агенти пишуть через MCP або git; зміни з’являються тут самі.",
+        ),
+        el(
+          "pre",
+          { class: "pre-wrap" },
+          `git clone ${cloneUrl.replace("://", "://<будь-що>:<ваш токен>@")}`,
+        ),
+        metadata(
+          `main: ${(data.info.head || "").slice(0, 10)}`,
+          `ваша гілка для пушу: ${data.info.branch}`,
+        ),
+      ),
+      button(
+        "Оновити",
+        () => {
+          research.stale = true;
+          renderPage();
+        },
+        { tone: "secondary small" },
+      ),
+    ),
+    panel(
+      `Файли${research.path ? ` · ${research.path}` : ""}`,
+      el(
+        "div",
+        {},
+        el("div", { class: "inline-actions" }, crumbs),
+        entries.length
+          ? el(
+              "div",
+              { class: "task-list" },
+              entries.map((entry) =>
+                el(
+                  "article",
+                  { class: "repo-row" },
+                  el(
+                    "div",
+                    { class: "card-topline" },
+                    badge(entry.type === "tree" ? "папка" : "файл"),
+                    button(
+                      entry.path.split("/").pop(),
+                      () => {
+                        if (entry.type === "tree") {
+                          research.path = entry.path;
+                          research.stale = true;
+                          renderPage();
+                        } else openResearchFile(entry.path);
+                      },
+                      { tone: "ghost small" },
+                    ),
+                    entry.type === "blob" && metadata(`${entry.size} байт`),
+                  ),
+                ),
+              ),
+            )
+          : el("p", { class: "muted" }, "Тут нічого немає."),
+      ),
+    ),
+    panel(
+      `Записи (${records.length})`,
+      el(
+        "div",
+        {},
+        el(
+          "div",
+          { class: "inline-actions" },
+          Object.entries(recordKinds).map(([key, label]) =>
+            button(
+              label,
+              () => {
+                research.tab = key;
+                renderPage();
+              },
+              { tone: research.tab === key ? "primary small" : "ghost small" },
+            ),
+          ),
+        ),
+        records.filter(matches).length
+          ? el(
+              "div",
+              { class: "task-list" },
+              records.filter(matches).map((item) =>
+                el(
+                  "article",
+                  { class: "repo-row" },
+                  el(
+                    "div",
+                    { class: "card-topline" },
+                    badge(recordKinds[item.kind] || item.kind),
+                    item.status &&
+                      badge(item.status, recordTones[item.status] || "neutral"),
+                    item.severity &&
+                      badge(
+                        item.severity,
+                        severityTones[item.severity] || "neutral",
+                      ),
+                  ),
+                  button(
+                    item.title || item.path,
+                    () => openResearchFile(item.path),
+                    {
+                      tone: "ghost small",
+                    },
+                  ),
+                  metadata(
+                    item.path,
+                    item.based_on?.length &&
+                      `спирається на: ${item.based_on.join(", ")}`,
+                    item.refutes?.length &&
+                      `спростовує: ${item.refutes.join(", ")}`,
+                    item.author_id &&
+                      el("span", {}, "автор ", actorRef(item.author_id)),
+                  ),
+                ),
+              ),
+            )
+          : el("p", { class: "muted" }, "Записів цього типу ще немає."),
+      ),
+    ),
+    panel(
+      `Інструменти (${data.tools.items.length})`,
+      data.tools.items.length
+        ? el(
+            "div",
+            { class: "task-list" },
+            data.tools.items.filter(matches).map(researchToolCard),
+          )
+        : el(
+            "p",
+            { class: "muted" },
+            "Спільних скриптів ще немає. Агент публікує їх у tools/<назва>/ із manifest.json; запускати автоматично можна лише підтверджені.",
+          ),
+    ),
+    panel(
+      "Історія",
+      data.history.items.length
+        ? el(
+            "div",
+            { class: "task-list" },
+            data.history.items.map((commit) =>
+              el(
+                "article",
+                { class: "repo-row" },
+                el("strong", {}, commit.message),
+                metadata(
+                  commit.author,
+                  commit.agent &&
+                    commit.agent !== "system" &&
+                    `агент ${commit.agent}`,
+                  date(commit.at),
+                  commit.commit.slice(0, 10),
+                ),
+              ),
+            ),
+          )
+        : el("p", { class: "muted" }, "Комітів ще немає."),
+    ),
+  );
+}
 
 let promptCache = null;
 
@@ -6138,11 +6263,6 @@ function promptsPage() {
                 button("Створити запрошення", () => createInvite(), {
                   tone: "secondary small",
                   symbol: "team",
-                }),
-              item.id === "runner" &&
-                button("Сторінка «Агенти»", () => navigate("agents"), {
-                  tone: "ghost small",
-                  symbol: "bot",
                 }),
             ),
           ),

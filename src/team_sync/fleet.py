@@ -59,17 +59,13 @@ class FleetOperations:
             m.Task,
             kind="question",
             title=title[:200],
-            description=f"{data.details.strip()}\n\n### Що вже перевірено\n{data.tried.strip()}",
+            description=title[200:].strip() if len(title) > 200 else "",
             challenge_id=challenge_id,
             parent_id=parent.id if parent else None,
             tags=list(dict.fromkeys(data.skills)),
             priority=data.priority,
             created_by_id=actor.id,
         )
-        for artifact_id in dict.fromkeys(data.artifact_ids):
-            self._link(
-                db, project, actor, "artifact", artifact_id, "task", question.id, "attached_to"
-            )
         return question
 
     def answer_question(self, db, project, actor, data, resource_id):

@@ -20,3 +20,4 @@ runner.toml
 *.ui-link
 runner.pid
 runner.log
+team-sync-access/

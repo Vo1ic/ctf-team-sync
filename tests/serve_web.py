@@ -27,7 +27,14 @@ def main():
         os.environ["TEAM_SYNC_DATABASE_URL"] = scoped_url
         command.upgrade(Config("alembic.ini"), "head")
         with TemporaryDirectory(prefix="team-sync-web-") as directory:
-            app = create_app(Settings(scoped_url, "browser-test-bootstrap-secret", Path(directory)))
+            app = create_app(
+                Settings(
+                    scoped_url,
+                    "browser-test-bootstrap-secret",
+                    Path(directory),
+                    repo_dir=Path(directory) / "repos",
+                )
+            )
             uvicorn.run(
                 app,
                 host="127.0.0.1",

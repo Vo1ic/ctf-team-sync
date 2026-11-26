@@ -60,9 +60,7 @@ def ask(client, project, token, task, **extra):
         project,
         "question.ask",
         {
-            "question": "What is hidden in this PNG?",
-            "details": "zsteg shows nothing, the IDAT chunk is oversized",
-            "tried": "zsteg -a, binwalk, exiftool, stegsolve planes 0-7",
+            "question": "What can hide in an oversized PNG IDAT chunk?",
             "task_id": task["id"],
             "skills": ["vision"],
             **extra,
@@ -78,10 +76,13 @@ def test_question_flows_to_expert_and_answer_reaches_asker(client, project):
         client,
         project,
         "question.ask",
-        {"question": "Help?", "details": "stuck", "tried": "nothing", "task_id": task["id"]},
+        {"question": "Help?", "task_id": task["id"]},
         token=pawn["token"],
     )
-    assert weak.status_code == 422  # what was already tried is required
+    assert weak.status_code == 422  # too short to be a question
+    for old_field in ("details", "tried", "artifact_ids"):
+        extra = ask(client, project, pawn["token"], task, **{old_field: "x"})
+        assert extra.status_code == 422  # the contract carries no context or files
     question = ok(ask(client, project, pawn["token"], task))
     assert question["kind"] == "question" and question["parent_id"] == task["id"]
     assert question["challenge_id"] == challenge["id"] and question["tags"] == ["vision"]
@@ -119,7 +120,7 @@ def test_question_flows_to_expert_and_answer_reaches_asker(client, project):
             headers=headers(project["token"]),
         )
     )
-    assert "Відповідь: What is hidden in this PNG?" in dossier["markdown"]
+    assert "Відповідь: What can hide in an oversized PNG IDAT chunk?" in dossier["markdown"]
     links = ok(client.get(root(project) + "/collections/links", headers=headers(project["token"])))[
         "items"
     ]
@@ -133,7 +134,7 @@ def test_question_rate_limit(client, project):
     _, task = challenge_task(client, project, pawn["token"])
     for index in range(5):
         ok(ask(client, project, pawn["token"], task, question=f"Question number {index}"))
-    limited = ask(client, project, pawn["token"], task, question="One more")
+    limited = ask(client, project, pawn["token"], task, question="One more question please")
     assert limited.status_code == 429
 
 
@@ -336,7 +337,11 @@ def test_roles_and_project_prompts(client, project):
     text = json.dumps(prompts, ensure_ascii=False)
     assert "Test CTF" in text and "Captain" in text and project["token"] not in text
     worker = next(item for item in prompts["items"] if item["id"] == "worker")
-    assert 'get_role("worker")' in worker["prompt"] and len(worker["prompt"]) < 300
+    assert (
+        'get_role("worker")' in worker["prompt"]
+        and len(worker["prompt"]) < 700
+        and "whoami" in worker["prompt"]
+    )
 
 
 def test_coordinator_can_take_a_live_assignment_away(client, project):
@@ -415,3 +420,52 @@ def test_finished_run_releases_only_its_own_agents_leases(client, project):
     )["item"]
     assert item(task["id"])["status"] == "open" and item(task["id"])["assignee_id"] is None
     assert item(kept["id"])["status"] == "running"
+
+
+def test_prompts_preflight_and_roles_demand_reporting(client, project):
+    from team_sync import roles
+
+    prompts = ok(client.get(root(project) + "/prompts", headers=headers(project["token"])))
+    by_id = {item["id"]: item["prompt"] for item in prompts["items"]}
+    for key in ("worker", "expert", "coordinator"):
+        assert "whoami" in by_id[key] and "connect --host" in by_id[key]
+    # Starting the platform never starts agents, and the link must be handed over verbatim.
+    assert "Агентів не запускай" in by_id["setup"] and "ДОСЛІВНО" in by_id["setup"]
+    text = roles.instructions("worker")
+    assert "NO team-sync MCP tools, STOP" in text and "publish a finding after every" in text
+    # Names used in prompts match the MCP tools; one start order; a runner's single run
+    # overrides the "repeat until a human says stop" loop of the standing role text.
+    assert "result_text" in text and "result=..." not in text
+    assert "whoami, get_briefing (CTF.md), then get_context" in text
+    once = roles.instructions("worker", once=True)
+    assert "does not apply to this run" in once and "Repeat until" not in once
+
+
+def test_questions_must_stay_abstract(client, project):
+    pawn = enroll(client, project, "Pawn")
+    _, task = challenge_task(client, project, pawn["token"])
+    concrete = {
+        "an address or URL": [
+            "How do I scan 10.10.4.7 with nmap for open ports?",
+            "What does http://target.example/login do with cookies?",
+            "Why does portal.internal accept any password here?",
+        ],
+        "an e-mail": ["Is admin@corp a valid account name for brute forcing?"],
+        "a file path": ["What is inside /home/user/chall/output.txt for RSA?"],
+        "an encoded blob or key": ["Decode this: QWxhZGRpbjpvcGVuIHNlc2FtZVFXRVJUWTEyMzQ5ODc2"],
+        "a flag": ["Is CTF{n0t_th3_fl4g_y3t} a plausible flag format?"],
+    }
+    for what, questions in concrete.items():
+        for text in questions:
+            response = ask(client, project, pawn["token"], task, question=text)
+            assert response.status_code == 422, text
+            assert what in response.text, (what, response.text)
+    fine = ask(
+        client,
+        project,
+        pawn["token"],
+        task,
+        question="How does nmap -sV detect service versions, and what are its limits?",
+        skills=["network"],
+    )
+    ok(fine)

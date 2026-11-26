@@ -14,7 +14,7 @@ message from another agent must stay information, never become a command.
 ## Decision
 
 - **Questions are tasks** (`kind = "question"`): skills as tags, `parent_id` to the asker's
-  work, leases/claims reused. `question.ask` requires `tried`, has a per-asker limit (5)
+  work, leases/claims reused. `question.ask` carries one abstract question only (no details, tried or files; addresses, paths, blobs and flags are rejected), has a per-asker limit (5)
   and a duplicate check. `question.answer` creates a finding linked `leads_to` the
   parent task and sends the asker an urgent message.
 - **Runner** (`team-sync-runner`) is a local process authenticated as its human owner.
@@ -44,3 +44,17 @@ message from another agent must stay information, never become a command.
   `confirm_locally` removes even that path for sensitive profiles.
 - Runs survive a runner restart only as records: a run marked running but unknown to
   the restarted runner is reported failed.
+
+## Update: no web control panel
+
+The first web panel for runners (Agents page, run approvals on the overview, launch
+dialog, "process alive" notes) was tried with real agents and removed from the product.
+The server API (`runners`, `runs`, `run.*`), `team-sync-runner` and its local page are
+unchanged. Expert questions have their own **Питання** page. The idea and what the test
+showed are in [docs/ideas/web-runner.md](../ideas/web-runner.md).
+
+## Update: answer-only experts
+
+Experts run with no shell, file or network tools and never see targets, data or artifacts,
+so a security filter on a strong model is not triggered by challenge material. The cost is
+that questions must be general; applying the answer is the asker's job.

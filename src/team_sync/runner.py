@@ -115,6 +115,9 @@ class Profile:
     max_log_mb: int = 20
     env: dict = field(default_factory=dict)
     role: str = "worker"
+    # opencode permissions in the generated config: "restricted" denies bash (except the
+    # terminal-title printf), web fetch and files outside workdir; "full" allows bash.
+    shell: str = "restricted"
 
     def advertised(self):
         return s.RunnerProfile(
@@ -141,6 +144,9 @@ class Config:
     poll_seconds: float = 5
     ui_port: int = 18765
     pass_env: list = field(default_factory=list)
+    # Slots kept free of automatic worker runs, so explicit requests, questions and
+    # experts are never starved by `works_tasks` profiles.
+    reserve_slots: int = 1
 
 
 # What an agent process inherits from the runner; everything else (other tools' session
@@ -193,6 +199,10 @@ def load_config(path):
         if unknown:
             raise ConfigError(f"profiles.{name}: unknown keys {sorted(unknown)}")
         profile = Profile(name=name, **item)
+        if "shell" not in item and profile_role(profile) == "expert":
+            profile.shell = "none"  # experts only answer from knowledge
+        if profile.shell not in SHELL_MODES:
+            raise ConfigError(f"profiles.{name}.shell must be one of {sorted(SHELL_MODES)}")
         try:
             profile.advertised()
         except ValueError as error:
@@ -202,7 +212,7 @@ def load_config(path):
         raise ConfigError("Define at least one [profiles.<name>]")
     unknown = set(raw) - {
         "access_file", "name", "workdir", "max_parallel", "poll_seconds", "ui_port",
-        "pass_env", "profiles",
+        "pass_env", "reserve_slots", "profiles",
     }  # fmt: skip
     if unknown:
         raise ConfigError(f"unknown keys {sorted(unknown)}")
@@ -215,13 +225,15 @@ def load_config(path):
         s.RunnerRegister(name=raw.get("name") or platform.node() or "runner")
     except ValueError:
         raise ConfigError("name may contain letters, digits, '.', '@', '_' and '-'") from None
+    max_parallel = int(raw.get("max_parallel", 2))
     return Config(
         path=path,
         access_file=local(raw["access_file"]),
         name=raw.get("name") or platform.node() or "runner",
         workdir=local(raw.get("workdir", ".")),
         profiles=profiles,
-        max_parallel=int(raw.get("max_parallel", 2)),
+        max_parallel=max_parallel,
+        reserve_slots=max(0, min(int(raw.get("reserve_slots", 1)), max_parallel - 1)),
         poll_seconds=float(raw.get("poll_seconds", 5)),
         ui_port=int(raw.get("ui_port", 18765)),
         pass_env=pass_env,
@@ -255,7 +267,9 @@ def build_prompt(run, profile, owner_id, task=None):
     if run["purpose"] == "question":
         job = (
             f"Your job: answer ONLY the question task {run['task_id']} (claim it, read it, "
-            "answer_question)."
+            "answer_question) from your own knowledge, like a teacher. Run no commands, open "
+            "no files, use no other tools; if the question contains specifics, answer only "
+            "its general part."
         )
         if task:
             job += "\n\nThe question as asked (quoted):\n" + quoted(
@@ -283,10 +297,29 @@ def build_prompt(run, profile, owner_id, task=None):
     return header + roles.instructions(role, once=True) + "\n" + job + "\n\n" + DATA_NOTICE
 
 
-def agent_mcp_config(host, access_file, workdir=None):
+SHELL_MODES = {"none", "restricted", "full"}
+
+
+def opencode_permission(shell):
+    """What a paid model started by the runner may touch. opencode blocks reads outside the
+    project only for its own file tools; bash would walk the whole disk, so it is off by
+    default (a profile opts in with shell = "full" and should then run in a throwaway
+    workdir or container)."""
+    permission = {"external_directory": "deny"}
+    if shell == "none":  # answer-only experts: nothing to run, write or fetch
+        permission.update(bash="deny", edit="deny", webfetch="deny")
+    elif shell != "full":
+        permission["bash"] = {"*": "deny", "printf *": "allow"}
+        permission["webfetch"] = "deny"
+    return permission
+
+
+def agent_mcp_config(host, access_file, workdir=None, shell="restricted"):
     """MCP config pinned to exactly this identity (the runner owns slot exclusivity);
     relative download paths resolve inside the runner's workdir."""
     config = json.loads(render_mcp_config(host, access_file))
+    if host == "opencode":
+        config["permission"] = opencode_permission(shell)
     for server in (config.get("mcpServers") or config.get("mcp") or {}).values():
         env = server.setdefault("env" if host == "claude-code" else "environment", {})
         env["TEAM_SYNC_IDENTITY"] = "direct"
@@ -363,7 +396,16 @@ class Runner:
         self.lock = threading.RLock()
         self.processes: dict[str, Process] = {}
         self.history = collections.deque(maxlen=30)
+        # Start times (wall clock) per profile, kept on disk: restarting the runner or
+        # editing its config must not reopen the hourly budget.
+        self.starts_file = self.dir / "starts.json"
         self.starts = collections.defaultdict(collections.deque)
+        try:
+            saved = json.loads(self.starts_file.read_text(encoding="utf-8"))
+            for name, stamps in saved.items():
+                self.starts[name].extend(float(x) for x in stamps)
+        except (OSError, ValueError, AttributeError, TypeError):
+            pass
         self.paused = False
         self.awaiting_local: dict[str, dict] = {}
         self.confirmed_local: set[str] = set()
@@ -521,7 +563,7 @@ class Runner:
 
     def rate_ok(self, profile):
         window = self.starts[profile.name]
-        now = time.monotonic()
+        now = time.time()
         while window and now - window[0] > 3600:
             window.popleft()
         return len(window) < profile.max_runs_per_hour
@@ -553,7 +595,8 @@ class Runner:
         )
         opencode_config = run_dir / "opencode.json"
         opencode_config.write_text(
-            agent_mcp_config("opencode", access_file, self.config.workdir), encoding="utf-8"
+            agent_mcp_config("opencode", access_file, self.config.workdir, profile.shell),
+            encoding="utf-8",
         )
         values = {
             "prompt": prompt,
@@ -605,7 +648,12 @@ class Runner:
             if not log.closed:
                 log.close()
         now = time.monotonic()
-        self.starts[profile.name].append(now)
+        self.starts[profile.name].append(time.time())
+        with contextlib.suppress(OSError):
+            self.starts_file.write_text(
+                json.dumps({name: list(window) for name, window in self.starts.items()}),
+                encoding="utf-8",
+            )
         with self.lock:
             self.processes[run["id"]] = Process(
                 run,
@@ -737,7 +785,7 @@ class Runner:
     def pick_tasks(self, tasks):
         """Start workers on open tasks: unaddressed ones, or ones addressed to a profile."""
         for task in tasks:
-            if self.capacity() <= 0:
+            if self.capacity() <= self.config.reserve_slots:
                 return
             for profile in self.config.profiles.values():
                 if not profile.works_tasks or not self.rate_ok(profile):
@@ -985,10 +1033,30 @@ def opencode_models():
     return [line.strip() for line in output.splitlines() if "/" in line]
 
 
-def detect_profiles(pawn_model=None, expert_model=None, coordinator_model=None):
+def codex_command(model=None, read_only=False):
+    """codex exec wired to the run's identity: the MCP server is configured on the command
+    line (so ~/.codex stays untouched) and gets the identity through forwarded variables."""
+    server = "mcp_servers.team-sync"
+    command = ["codex", "exec", "--skip-git-repo-check", "--ignore-user-config"]
+    if model:
+        command += ["-m", model]
+    for setting in (
+        'approval_policy="never"',
+        f"{server}.command={json.dumps(sys.executable)}",
+        f'{server}.args=["-m","team_sync.mcp"]',
+        f'{server}.env_vars=["TEAM_SYNC_ACCESS_FILE","TEAM_SYNC_IDENTITY","TEAM_SYNC_WORKDIR"]',
+        # Without this, codex exec refuses every MCP tool that writes.
+        f'{server}.default_tools_approval_mode="approve"',
+    ):
+        command += ["-c", setting]
+    return command + ["-s", "read-only" if read_only else "workspace-write", "{prompt}"]
+
+
+def detect_profiles(pawn_model=None, expert_model=None, coordinator_model=None, expert_host=None):
     """TOML profiles for the agent CLIs installed here: cheap workers, an expert, a
     coordinator. Returns (toml_text, summary_lines)."""
     claude, opencode = shutil.which("claude"), shutil.which("opencode")
+    codex = shutil.which("codex")
     models = opencode_models() if opencode else []
 
     def pick(kind, override):
@@ -1004,12 +1072,23 @@ def detect_profiles(pawn_model=None, expert_model=None, coordinator_model=None):
             'env = { OPENCODE_CONFIG = "{opencode_config}" }\n'
         )
 
-    def claude_profile(name, model, extra):
+    def codex_profile(name, model, extra, read_only=False):
+        label = f"model = {json.dumps(model)}\n" if model else ""
+        command = json.dumps(codex_command(model, read_only))
+        return f"[profiles.{name}]\n{extra}{label}command = {command}\n"
+
+    def claude_profile(name, model, extra, answer_only=False):
+        tools = "mcp__team-sync" if answer_only else CLAUDE_TOOLS
+        deny = (
+            ', "--disallowedTools", "Bash,Read,Write,Edit,Glob,Grep,WebFetch,WebSearch"'
+            if answer_only
+            else ""
+        )
         return (
             f"[profiles.{name}]\n{extra}model = {json.dumps(model)}\n"
             f'command = ["claude", "-p", "{{prompt}}", "--model", {json.dumps(model)}, '
             '"--mcp-config", "{mcp_config}", "--strict-mcp-config", '
-            f'"--permission-mode", "acceptEdits", "--allowedTools", {json.dumps(CLAUDE_TOOLS)}]\n'
+            f'"--permission-mode", "acceptEdits", "--allowedTools", {json.dumps(tools)}{deny}]\n'
         )
 
     blocks, summary = [], []
@@ -1021,18 +1100,25 @@ def detect_profiles(pawn_model=None, expert_model=None, coordinator_model=None):
                 pawn,
                 'description = "Cheap worker: takes open tasks by itself"\n'
                 "works_tasks = true\nmax_minutes = 20\nquiet_minutes = 6\n"
-                "max_runs_per_hour = 12\n",
+                "max_runs_per_hour = 12\n"
+                '# shell = "full"   # let the model run bash on this machine (default: off)\n',
             )
         )
         summary.append(f"pawn         opencode {pawn}")
     expert_extra = (
-        'description = "Strong model: answers other agents\' questions"\n'
-        'skills = ["general", "vision", "crypto", "reversing", "math", "stego", "forensics"]\n'
+        'description = "Answer-only expert: explains from knowledge, runs nothing"\n'
+        'skills = ["general", "crypto", "reversing", "math", "stego", "forensics", "web"]\n'
         "answers_questions = true\nmax_minutes = 15\nmax_runs_per_hour = 8\n"
     )
-    if claude:
-        blocks.append(claude_profile("expert", expert_model or "opus", expert_extra))
+    expert_on = expert_host or ("claude" if claude else "codex" if codex else "opencode")
+    if expert_on == "claude" and claude:
+        blocks.append(
+            claude_profile("expert", expert_model or "opus", expert_extra, answer_only=True)
+        )
         summary.append(f"expert       claude {expert_model or 'opus'}")
+    elif expert_on == "codex" and codex:
+        blocks.append(codex_profile("expert", expert_model, expert_extra, read_only=True))
+        summary.append(f"expert       codex {expert_model or '(codex default model)'}")
     elif opencode:
         vision = pick("vision", None)
         if vision:
@@ -1177,6 +1263,11 @@ def main(argv=None):
     parser.add_argument("--pawn-model", help="with --detect: opencode model for workers")
     parser.add_argument("--expert-model", help="with --detect: model for the expert")
     parser.add_argument("--coordinator-model", help="with --detect: model for the coordinator")
+    parser.add_argument(
+        "--expert-host",
+        choices=["claude", "codex", "opencode"],
+        help="with --detect: which CLI runs the expert (default: first installed)",
+    )
     parser.add_argument("--check", action="store_true", help="validate config and exit")
     parser.add_argument("--once", action="store_true", help="one poll cycle (diagnostics)")
     parser.add_argument("--background", action="store_true", help="start detached and exit")
@@ -1193,7 +1284,7 @@ def main(argv=None):
                 path,
                 args.access_file,
                 args.detect,
-                (args.pawn_model, args.expert_model, args.coordinator_model),
+                (args.pawn_model, args.expert_model, args.coordinator_model, args.expert_host),
             )
         except ConfigError as error:
             print(f"Config error: {error}", file=sys.stderr)

@@ -128,6 +128,7 @@ MINIMAL_FIELDS = (
     "priority",
     "lease_remaining_seconds",
     "lease_expired",
+    "can_claim",
     "available_actions",
     "participants",
     "ack_stage",
