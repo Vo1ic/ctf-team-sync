@@ -537,6 +537,11 @@ class AgentAction(Input):
 class WorkspaceQuery(Input):
     challenge_id: ID | None = None
     task_id: ID | None = None
+    since: int | None = Field(
+        default=None,
+        ge=0,
+        description="events_after of your previous get_context: adds what others did since",
+    )
     limit: int = Field(default=5, ge=1, le=20)
     max_chars: int = Field(default=12000, ge=4000, le=32000)
 

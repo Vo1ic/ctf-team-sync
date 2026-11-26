@@ -96,9 +96,16 @@ DEFAULT_BRIEFING = """\
    підтвердження флага («на перевірці»); відхилений флаг повертає її тобі.
    Застряг — `update_task(operation="release", reason=...)`, щоб інший продовжив.
 6. Гіпотези публікуй до перевірки, результати — з `based_on`/`refutes`; пастки —
-   `kind="decoy"`. Команди з доказами: `team-sync-agent run --task <id> -- <cmd>`.
+   `kind="decoy"`. Команди з доказами: `team-sync-agent run --task <id> -- <cmd>` — бажано,
+   але не обов'язково; інакше впиши команди в evidence знахідки.
 7. Файли завдання зберігай у `<workspace>/<категорія>/<завдання>/`
    (`team-sync-agent workspace` створить структуру й CHALLENGE.md).
+8. Командна синхронізація: після кожної знахідки й щонайменше раз на ~5 хвилин —
+   `get_attention` і `get_context(since=<events_after попереднього виклику>)`: дивись
+   `team` (хто що робить зараз), `changes` (що зробили інші) і не повторюй чуже.
+9. Кінець роботи: коли `project_state.stop=true` (усі завдання розв'язано) або прийшло
+   повідомлення «усе розв'язано» — не бери й не приєднуйся до нових робіт, дороби підсумок
+   і зупинись сам, не чекаючи команди людини.
 
 Повторно отримати цей документ: MCP `get_briefing` або `GET /api/v1/projects/<id>/ctf.md`.
 """
@@ -131,6 +138,8 @@ RESEARCH_BRIEFING = """\
 Структура: `SCOPE.md`, `RULES.md`, `recon/`, `hypotheses/`, `checks/<id>/`, `findings/`,
 `tools/<назва>/`, `report/`, `notes/`, `data/`.
 
+- Мета з флагами (машина HTB тощо): створи **один** challenge з назвою цілі й прив'язуй до
+  нього роботи; флаги подавай `create_flag`. Тоді `project_state` скаже, коли все готово.
 - Перед роботою: `repo_search` і `repo_records` — чи цього вже не робили. Прочитай `SCOPE.md`
   і `RULES.md`: вони обов'язкові.
 - Гіпотеза (`hypotheses/<id>.md`, front-matter: id, title, status) пишеться до перевірки;

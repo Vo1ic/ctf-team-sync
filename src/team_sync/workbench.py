@@ -12,6 +12,7 @@ from team_sync.core import record
 from team_sync.editing import receipt_stage
 from team_sync.onboarding import participants
 from team_sync.schemas import AgentAction, AttentionQuery
+from team_sync.state import project_state
 from team_sync.workflows import actor_records
 
 MODELS = {
@@ -340,6 +341,66 @@ def workspace(core, db, project, actor, query):
             .where(m.Flag.verification_status == "unverified")
             .order_by(m.Flag.created_at, m.Flag.id)
         )
+    names = {
+        item.id: item.name
+        for item in db.scalars(select(m.Actor).where(m.Actor.project_id == project.id))
+    }
+    for block in content.values():
+        for item in block.get("items", []):
+            if item.get("assignee_id") in names:
+                item["assignee_name"] = names[item["assignee_id"]]
+            if item.get("author_id") in names:
+                item["author_name"] = names[item["author_id"]]
+    team = [
+        {
+            "name": name,
+            "kind": kind,
+            "state": entry.state,
+            "detail": clip(entry.detail, 140),
+            "task_id": entry.task_id,
+            "updated_at": entry.updated_at.isoformat(),
+        }
+        for entry, name, kind in db.execute(
+            select(m.Activity, m.Actor.name, m.Actor.kind)
+            .join(
+                m.Actor,
+                and_(
+                    m.Actor.project_id == m.Activity.project_id, m.Actor.id == m.Activity.actor_id
+                ),
+            )
+            .where(
+                m.Activity.project_id == project.id,
+                m.Activity.actor_id != actor.id,
+                m.Activity.expires_at > timestamp,
+                m.Actor.active.is_(True),
+            )
+            .order_by(m.Activity.updated_at.desc())
+            .limit(15)
+        )
+    ]
+    changes = None
+    if query.since is not None:
+        from team_sync.journal import ROUTINE
+
+        changes = [
+            {
+                "seq": event.seq,
+                "type": event.type,
+                "by": names.get(event.actor_id),
+                "resource": (event.payload or {}).get("resource_id"),
+            }
+            for event in db.scalars(
+                select(m.Event)
+                .where(
+                    m.Event.project_id == project.id,
+                    m.Event.seq > query.since,
+                    m.Event.actor_id != actor.id,
+                    m.Event.type.not_in(ROUTINE),
+                )
+                .order_by(m.Event.seq)
+                .limit(30)
+            )
+        ]
     owner = core.get(db, m.Actor, project.id, actor.owner_id) if actor.owner_id else None
     me = brief(actor)
     if owner:
@@ -356,6 +417,9 @@ def workspace(core, db, project, actor, query):
             "capabilities": project.capabilities,
         },
         "self": me,
+        "project_state": project_state(db, project),
+        "team": team,
+        **({"changes": changes} if changes is not None else {}),
         "events_after": project.event_seq,
         "scope": {"challenge_id": challenge_id, "task_id": query.task_id},
         "allowed_operations": operations(actor.role, actor.kind),
@@ -410,6 +474,18 @@ def workspace(core, db, project, actor, query):
             break
         if content[name]["items"]:
             content[name]["items"] = [minimal(item) for item in content[name]["items"]]
+            result["truncated"] = True
+    # Awareness extras shrink before any section loses its items.
+    if oversize():
+        result["team"] = result["team"][:3]
+        if "changes" in result:
+            result["changes"] = result["changes"][:8]
+    if oversize():
+        state = result["project_state"]
+        result["project_state"] = {"work_state": state["work_state"], "stop": state["stop"]}
+        result["team"] = []
+        if "changes" in result:
+            result["changes"] = result["changes"][:3]
             result["truncated"] = True
     # 2) Drop items from the least important sections, keeping one per non-empty section.
     for keep in (1, 0):

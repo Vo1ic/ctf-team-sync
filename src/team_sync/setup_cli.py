@@ -34,6 +34,12 @@ def add_parsers(commands):
     init.add_argument("--name", required=True, help="CTF/project name")
     init.add_argument("--owner", required=True, help="Your nickname, e.g. Vo1ic")
     init.add_argument(
+        "--profile",
+        choices=["jeopardy", "attack_defense", "custom", "research"],
+        default="jeopardy",
+        help="research = shared git repository for pentests and long investigations",
+    )
+    init.add_argument(
         "--out", default=".team-sync", help="Directory for owner.json and invite.json"
     )
     init.add_argument(
@@ -264,7 +270,7 @@ def init_project(args):
         response = http.post(
             f"{url}/api/v1/projects",
             headers={"Authorization": f"Bearer {token}"},
-            json={"name": args.name, "owner_name": args.owner},
+            json={"name": args.name, "owner_name": args.owner, "profile": args.profile},
         )
         if response.is_error:
             raise identity.remote_problem(response, url)
@@ -288,7 +294,7 @@ def init_project(args):
         invite_file = identity.write_private(
             out / "invite.json", {"schema_version": 1, "url": public, "invite": invited["token"]}
         )
-    print(f"project:      {args.name} ({project_id})")
+    print(f"project:      {args.name} ({project_id}), profile {args.profile}")
     print(f"owner access: {owner_file}  (keep private; this is you)")
     print(f"team invite:  {invite_file}  (give to teammates together with the MCP config)")
     print()

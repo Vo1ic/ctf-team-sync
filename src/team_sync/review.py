@@ -129,6 +129,8 @@ class ReviewOperations:
             )
             if assignee and assignee != actor.id:
                 self._notice(db, project, actor, assignee, text, task, "status", priority)
+        if flag.verification_status == "confirmed":
+            self.announce_all_solved(db, project, actor)
 
     def close_solved(self, db, project, actor, challenge_id):
         """A confirmed flag makes remaining work on the challenge pointless.
@@ -147,12 +149,22 @@ class ReviewOperations:
         ):
             live = task.status == "running" and task.lease_until and task.lease_until > now
             if live:
-                if task.assignee_id and task.assignee_id != actor.id:
+                # Everyone on the task hears it, not only the holder: joined helpers keep
+                # working otherwise.
+                helpers = set(
+                    db.scalars(
+                        select(m.TaskParticipant.actor_id).where(
+                            m.TaskParticipant.project_id == project.id,
+                            m.TaskParticipant.task_id == task.id,
+                        )
+                    )
+                )
+                for recipient in ({task.assignee_id} | helpers) - {None, actor.id}:
                     self._notice(
                         db,
                         project,
                         actor,
-                        task.assignee_id,
+                        recipient,
                         f"Флаг для «{task.title}» уже підтверджено. Зупиніться й завершіть "
                         "роботу з without_flag=true або відпустіть її.",
                         task,
@@ -176,6 +188,26 @@ class ReviewOperations:
                     "version": task.version,
                 },
             )
+
+    def announce_all_solved(self, db, project, actor):
+        """When the last challenge is solved, tell every agent to stop (once)."""
+        from team_sync.state import STOP_TEXT, project_state
+
+        if not project_state(db, project)["stop"]:
+            return
+        if db.scalar(
+            select(m.Message.id)
+            .where(m.Message.project_id == project.id, m.Message.body == STOP_TEXT)
+            .limit(1)
+        ):
+            return
+        for agent in db.scalars(
+            select(m.Actor).where(
+                m.Actor.project_id == project.id, m.Actor.kind == "agent", m.Actor.active.is_(True)
+            )
+        ):
+            if agent.id != actor.id:
+                self._notice(db, project, actor, agent.id, STOP_TEXT, None, "status", "urgent")
 
     # ----- hints -------------------------------------------------------------------------
 

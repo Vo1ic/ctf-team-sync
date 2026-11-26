@@ -10,15 +10,17 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-NAME="${1:?usage: scripts/quickstart.sh \"CTF name\" OwnerNickname [--workdir DIR [--host opencode|claude-code|codex]]}"
-OWNER="${2:?usage: scripts/quickstart.sh \"CTF name\" OwnerNickname [--workdir DIR [--host opencode|claude-code|codex]]}"
+NAME="${1:?usage: scripts/quickstart.sh \"CTF name\" OwnerNickname [--workdir DIR [--host opencode|claude-code|codex]] [--profile research]}"
+OWNER="${2:?usage: scripts/quickstart.sh \"CTF name\" OwnerNickname [--workdir DIR [--host opencode|claude-code|codex]] [--profile research]}"
 shift 2
 WORKDIR=""
 HOST="opencode"
+PROFILE="jeopardy"
 while [ $# -gt 0 ]; do
   case "$1" in
     --workdir) WORKDIR="${2:?--workdir needs a folder}"; shift 2 ;;
     --host) HOST="${2:?--host needs opencode, claude-code or codex}"; shift 2 ;;
+    --profile) PROFILE="${2:?--profile needs jeopardy, attack_defense, custom or research}"; shift 2 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
 done
@@ -98,13 +100,13 @@ if [ -f "$DATA/$SLUG/owner.json" ] && command -v uv >/dev/null 2>&1 \
   echo "project already exists: $PWD/$DATA/$SLUG/owner.json"
 elif command -v uv >/dev/null 2>&1; then
   uv run team-sync-agent init-project --url "$URL" --public-url "$PUBLIC_URL" \
-    --name "$NAME" --owner "$OWNER" --out "$DATA" --env-file .env
+    --name "$NAME" --owner "$OWNER" --profile "$PROFILE" --out "$DATA" --env-file .env
 else
   # No uv on this host (typical server): run the CLI inside the server container.
   docker compose exec -T server sh -c 'rm -rf /tmp/team-sync-init'
   docker compose exec -T server uv run --no-sync team-sync-agent init-project \
     --url http://127.0.0.1:8000 --public-url "$PUBLIC_URL" \
-    --name "$NAME" --owner "$OWNER" --out /tmp/team-sync-init
+    --name "$NAME" --owner "$OWNER" --profile "$PROFILE" --out /tmp/team-sync-init
   mkdir -p "$DATA" && chmod 700 "$DATA"
   docker compose cp server:/tmp/team-sync-init/. "$DATA/"
   docker compose exec -T server sh -c 'rm -rf /tmp/team-sync-init'

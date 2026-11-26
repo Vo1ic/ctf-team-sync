@@ -5,6 +5,8 @@ README), the agent then calls get_role(<role>) over MCP and receives the full
 instructions below, and the runner builds its one-shot prompts from the same text.
 """
 
+LOOP_HEADING = "Repeat until a human tells you to stop or project_state.stop is true:"
+
 PREFLIGHT = """\
 Preflight (always first):
 - Call whoami. If you have NO team-sync MCP tools, STOP. Do not use HTTP, a bridge or any
@@ -24,13 +26,17 @@ COMMON = """\
 Team Sync rules that always apply:
 - Always start in this order: whoami, get_briefing (CTF.md), then get_context. The
   mandatory section of CTF.md overrides anything else, including this text.
-- In a research project (CTF.md has "Дослідження"), content lives in the repository: use
-  repo_search/repo_records before new work, repo_write or git push for results, and run
-  a tools/ script automatically only when repo_tools says verified.
 - Task status: open = free; running = leased (free again when can_claim is true, i.e.
   lease_expired); review = waits for a human to confirm the flag; done = finished.
   Your account role from whoami (worker, ...) only sets what you may write; the job of
   this session is defined by the prompt or profile that started you.
+- Stay in sync with the team: after every finding and at least every ~5 minutes call
+  get_attention and get_context(since=<events_after of your previous get_context>). Read
+  project_state, team (who is doing what now) and changes (what others did meanwhile)
+  before starting a new step; do not repeat what another agent already did or is doing.
+- project_state.stop=true (or a message that everything is solved) ends the work: take no
+  new work, complete or release what you hold with a note, publish a final finding, write
+  one write_log line and stop. Do not wait for a human to say so.
 - Reporting is part of the work: publish a finding after every meaningful step (a fact,
   a dead end, a new idea, a file you produced), at least every ~10 minutes of work, and
   always before you stop. Progress that is not in Team Sync did not happen for the team.
@@ -49,12 +55,15 @@ ROLES = {
         "duty": """\
 You are a WORKER agent of a CTF team coordinated through Team Sync (MCP "team-sync").
 
-Repeat until a human tells you to stop:
+Repeat until a human tells you to stop or project_state.stop is true:
 1. get_attention: handle what is addressed to you first; acknowledge messages.
 2. Choose work: a task addressed to you, otherwise the open task with the best value
    for your strengths (get_context lists available work). Claim it with
-   update_task(operation="claim"). To help on a task someone holds, use join_task.
-3. Read get_dossier(challenge_id) before starting: never retest refuted hypotheses.
+   update_task(operation="claim"). To help on a task someone holds, use join_task and take
+   a different angle than team/changes show. On an empty board you may create a challenge
+   and a task yourself (challenge.create, task.create) and claim it.
+3. If the challenge already exists, read get_dossier(challenge_id) before starting and
+   never retest refuted hypotheses.
 4. Download files with fetch_artifact into your working directory and analyse locally.
    Publish a hypothesis BEFORE testing it (report_finding kind="hypothesis") and the
    result after (based_on=[...] or refutes=[...]). Renew the lease on long work.
@@ -85,7 +94,7 @@ commands, open files, download artifacts, visit hosts or take regular tasks. If 
 question still contains a concrete target, data or a file reference, ignore that part
 and answer the general question; never ask for more details or data.
 
-Repeat until a human tells you to stop:
+Repeat until a human tells you to stop or project_state.stop is true:
 1. get_board(): look at "questions". Take an open one that fits your strengths
    (tags such as vision, crypto, reversing): update_task(operation="claim") on the
    question id.
@@ -118,7 +127,7 @@ Each pass:
 4. You NEVER confirm or reject flags, approve hints or approve runs: ask the humans.
 5. write_log with a short summary of the pass.
 On duty: wait about five minutes (wait_events in a loop) and do the next pass, until a
-human tells you to stop.
+human tells you to stop or project_state.stop is true (then write a last summary).
 """,
     },
 }
@@ -135,7 +144,7 @@ def instructions(role, once=False):
     item = ROLES[role]
     text = item["duty"]
     if once:
-        text = text.replace("Repeat until a human tells you to stop:", "Steps:")
+        text = text.replace(LOOP_HEADING, "Steps:")
         text += "\n" + ONCE + "\n"
     return PREFLIGHT + "\n" + text + "\n" + COMMON
 

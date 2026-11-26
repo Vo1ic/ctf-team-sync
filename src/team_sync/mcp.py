@@ -613,8 +613,14 @@ async def get_context(
     task_id: s.ID | None = None,
     limit: int = 5,
     max_chars: int = 12000,
+    since: int | None = None,
 ) -> dict:
     """Start/resume here: bounded tasks, leases, pending messages and shared context.
+
+    Read project_state first: stop=true means everything is solved, take no new work and
+    finish up. `team` shows what other participants are doing now. Pass since=<events_after
+    from your previous call> to get `changes`: what others did meanwhile (new findings,
+    claims, flags). Call it again after every finding and at least every ~5 minutes.
 
     No acknowledgements or claims are performed. Use full resources for excerpted text.
     Sections always show at least one item when total > 0; "omitted"/"more" say how to
@@ -623,6 +629,7 @@ async def get_context(
     query = s.WorkspaceQuery(
         challenge_id=challenge_id,
         task_id=task_id,
+        since=since,
         limit=max(1, min(limit, 20)),
         max_chars=max(4000, min(max_chars, 32000)),
     )

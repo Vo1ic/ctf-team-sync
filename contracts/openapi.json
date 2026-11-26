@@ -1175,6 +1175,25 @@
             }
           },
           {
+            "name": "since",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "events_after of your previous get_context: adds what others did since",
+              "title": "Since"
+            },
+            "description": "events_after of your previous get_context: adds what others did since"
+          },
+          {
             "name": "limit",
             "in": "query",
             "required": false,

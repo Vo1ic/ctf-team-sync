@@ -127,3 +127,39 @@ def test_new_project_from_scratch_lands_in_the_new_project(tmp_path, live_server
         str(tmp_path / "elsewhere"),
     )
     assert "WARNING" not in clean.stdout
+
+
+def test_init_project_can_create_a_research_project(tmp_path, live_server):
+    import os
+    import subprocess
+    import sys
+
+    import httpx
+
+    env = {**os.environ, "TEAM_SYNC_BOOTSTRAP_TOKEN": "test-bootstrap-secret"}
+
+    def create(name, *extra):
+        done = subprocess.run(
+            [sys.executable, "-c", "from team_sync.agent import main; main()", "init-project",
+             "--url", live_server, "--name", name, "--owner", "Vo1ic",
+             "--out", str(tmp_path / "access"), *extra],
+            capture_output=True, text=True, env=env, cwd=tmp_path,
+        )  # fmt: skip
+        assert done.returncode == 0, done.stderr
+        return json.loads((tmp_path / "access" / identity.slugify(name) / "owner.json").read_text())
+
+    research = create("HTB Handler", "--profile", "research")
+    plain = create("Plain CTF")
+
+    def repo_status(access):
+        return httpx.get(
+            f"{live_server}/api/v1/projects/{access['project_id']}/repo",
+            headers={"Authorization": f"Bearer {access['token']}"},
+        ).status_code
+
+    assert repo_status(research) == 200 and repo_status(plain) == 409
+    briefing = httpx.get(
+        f"{live_server}/api/v1/projects/{research['project_id']}/ctf.md",
+        headers={"Authorization": f"Bearer {research['token']}"},
+    ).text
+    assert "Дослідження: спільний репозиторій" in briefing and "один** challenge" in briefing

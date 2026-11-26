@@ -121,7 +121,15 @@ class WorkflowOperations:
     def report_activity(self, db, project, actor, data, resource_id):
         task = self.get(db, m.Task, project.id, data.task_id) if data.task_id else None
         if task and task.assignee_id != actor.id:
-            fail(403, "not_assignee", "Report only your own task activity")
+            joined = db.scalar(
+                select(m.TaskParticipant.actor_id).where(
+                    m.TaskParticipant.project_id == project.id,
+                    m.TaskParticipant.task_id == task.id,
+                    m.TaskParticipant.actor_id == actor.id,
+                )
+            )
+            if not joined:
+                fail(403, "not_assignee", "Report only activity of a task you hold or joined")
         return self._activity(
             db, project, actor, actor, data.state, data.detail, task, data.ttl_seconds
         )

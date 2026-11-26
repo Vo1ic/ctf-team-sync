@@ -4,6 +4,8 @@
 #   scripts/up.sh "CTF Lviv 2026" Vo1ic --agents   also keep agents on call on this machine
 #   scripts/up.sh "HTB Takeoff" Vo1ic --workdir ~/work/takeoff --host opencode
 #                                                  new project + MCP config in that folder
+#   scripts/up.sh "HTB Handler" Vo1ic --profile research --workdir ~/work/handler
+#                                                  research mode: shared git repository
 #   scripts/up.sh --stop "CTF Lviv 2026"           stop this machine's agents
 # Safe to re-run: an existing project and a running runner are reused.
 # No agents are started by default: you choose which ones, in the web or the runner config.
@@ -21,7 +23,7 @@ if [ "${1:-}" = "--stop" ]; then
   exit 0
 fi
 
-USAGE='usage: scripts/up.sh "CTF name" OwnerNickname [--agents] [--workdir DIR [--host opencode|claude-code|codex]]'
+USAGE='usage: scripts/up.sh "CTF name" OwnerNickname [--agents] [--workdir DIR [--host opencode|claude-code|codex]] [--profile research]'
 NAME="${1:?$USAGE}"
 OWNER="${2:?$USAGE}"
 shift 2
@@ -30,7 +32,7 @@ FORWARD=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --agents) AGENTS="--agents"; shift ;;
-    --workdir|--host) FORWARD+=("$1" "${2:?$1 needs a value}"); shift 2 ;;
+    --workdir|--host|--profile) FORWARD+=("$1" "${2:?$1 needs a value}"); shift 2 ;;
     *) echo "unknown option: $1 ($USAGE)" >&2; exit 2 ;;
   esac
 done
