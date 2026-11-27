@@ -552,8 +552,8 @@ def connect(args):
             print("  wrong project. Remove that team-sync entry, or work outside that tree.")
     print()
     print("The agent reads MCP only when its session STARTS. Now:")
-    for host in hosts:
-        print(f"  1. Restart {host} in this folder:  cd {folder} && {HOST_FILES[host][1]}")
+    commands = " | ".join(HOST_FILES[host][1] for host in hosts)
+    print(f"  1. Restart the agent in this folder:  cd {folder} && {commands}")
     print("  2. Ask it first: «виклич whoami». A callsign and THIS project's name mean it works;")
     print("     no team-sync tools means the session was started before this step.")
     print("  3. Then give it a prompt from the web page «Промпти».")
