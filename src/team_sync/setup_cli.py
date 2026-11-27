@@ -383,7 +383,9 @@ def whoami(args):
     info = resolved.public()
     if args.title:
         # OSC 0 sets the terminal/tab title; printed to the terminal, not to logs.
-        sys.stdout.write(f"\033]0;{resolved.terminal_title}\007")
+        sys.stdout.write(
+            f"\033]0;{resolved.terminal_title}\007\033k{resolved.terminal_title}\033\\"
+        )
         sys.stdout.flush()
     print(json.dumps(info, ensure_ascii=False, indent=2))
     return 0

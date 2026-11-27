@@ -267,7 +267,14 @@ class Resolved:
 
     @property
     def terminal_title(self):
-        return f"{self.actor['name']} · {self.project_name or 'Team Sync'}"
+        # Project first, so tabs of several projects sort and read at a glance.
+        return f"{self.project_name or 'Team Sync'} · {self.actor['name']}"
+
+    @property
+    def title_command(self):
+        """One printf: OSC 0 (terminal/tab title) and the tmux/screen window name."""
+        title = self.terminal_title.replace("'", "")
+        return f"printf '\\033]0;%s\\007\\033k%s\\033\\\\' '{title}' '{title}'"
 
     def public(self):
         return {
@@ -284,7 +291,7 @@ class Resolved:
             # Same identity for shell commands: team-sync-agent --access-file <this> run ...
             "cli_access_file": self.agent_file or self.access_file,
             "terminal_title": self.terminal_title,
-            "set_terminal_title": f"printf '\\033]0;%s\\007' '{self.terminal_title}'",
+            "set_terminal_title": self.title_command,
             "notes": self.notes,
             **self.mismatch_fields(),
         }

@@ -18,8 +18,9 @@ Preflight (always first):
   and ~/.config); tell the human, do not work, do not "fix" it yourself.
 - If whoami says you are a human identity (kind != agent), stop and say so: the session
   was configured with the wrong access file.
-- Say your callsign (the name from whoami) in your first message, set it as the terminal
-  title, and work only under that identity.
+- Say your callsign (the name from whoami) in your first message, run the printf from
+  whoami.set_terminal_title (the tab then reads "<project> · <callsign>"), and work only
+  under that identity.
 """
 
 COMMON = """\

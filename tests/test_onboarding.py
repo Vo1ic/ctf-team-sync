@@ -331,7 +331,12 @@ def test_mcp_identity_per_process_invite_join_and_hot_reload(
                 assert joined["you"]["owner_name"] == "Vo1ic"
                 assert "підказки" in joined["ctf_md"]
                 me = await call(first, "whoami")
-                assert me["terminal_title"].startswith(joined["you"]["name"])
+                assert me["terminal_title"].endswith(joined["you"]["name"])  # "<project> · <name>"
+                assert me["terminal_title"].startswith(me["project"]["name"])
+                assert (
+                    me["set_terminal_title"].count("%s") == 2
+                    and "\\033k" in me["set_terminal_title"]
+                )
                 async with stdio_client(parameters(invite_file)) as (r2, w2):
                     async with ClientSession(r2, w2) as second:
                         await second.initialize()
