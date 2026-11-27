@@ -40,6 +40,12 @@ class Project(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     version: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
     briefing: Mapped[str] = mapped_column(Text, default="", server_default="")
+    # A person confirms the scope once; agents must not act against the target before that.
+    scope_approved_by_id: Mapped[str | None] = mapped_column(String(36))
+    scope_approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    scope_note: Mapped[str] = mapped_column(Text, default="", server_default="")
+    # Rules and briefing as they were when the person confirmed: a change needs a new yes.
+    scope_rules_digest: Mapped[str] = mapped_column(String(64), default="", server_default="")
 
 
 class Scoped:
@@ -257,6 +263,9 @@ class Message(Scoped, Base):
     group_key: Mapped[str | None] = mapped_column(String(128))
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     reply_to_id: Mapped[str | None] = mapped_column(String(36))
+    # A one-line TL;DR and the findings the message is about: cheap for the reader.
+    summary: Mapped[str] = mapped_column(String(200), default="", server_default="")
+    refs: Mapped[list] = mapped_column(JSON, default=list, server_default="[]")
     fingerprint: Mapped[str | None] = mapped_column(String(64), index=True)
     duplicate_count: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
     version: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
@@ -627,3 +636,26 @@ class RepoTool(Scoped, Base):
     decided_by_id: Mapped[str] = mapped_column(String(36))
     note: Mapped[str] = mapped_column(Text, default="", server_default="")
     decided_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class Claim(Scoped, Base):
+    """A named direction one participant works on for a while ("tunnel", "hypothesis:x").
+
+    Lighter than a task: no description or status flow, just an owner and an expiry that
+    everyone sees, so two participants do not start the same expensive thing."""
+
+    __tablename__ = "claims"
+    __table_args__ = scoped_constraints(
+        "claims",
+        reference("holder_id", "actors"),
+        reference("task_id", "tasks"),
+        Index("ix_claims_name", "project_id", "name_key"),
+    )
+    name: Mapped[str] = mapped_column(String(120))
+    name_key: Mapped[str] = mapped_column(String(120))
+    holder_id: Mapped[str] = mapped_column(String(36))
+    note: Mapped[str] = mapped_column(String(300), default="", server_default="")
+    task_id: Mapped[str | None] = mapped_column(String(36))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    released_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    version: Mapped[int] = mapped_column(Integer, default=1, server_default="1")

@@ -2643,6 +2643,50 @@
         }
       }
     },
+    "/api/v1/projects/{project_id}/claims": {
+      "get": {
+        "summary": "Claims",
+        "description": "Directions currently held by participants (name, holder, expiry).",
+        "operationId": "claims_api_v1_projects__project_id__claims_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+              "title": "Project Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/projects/{project_id}/repo": {
       "get": {
         "summary": "Repo Info",
@@ -3363,7 +3407,12 @@
               "flag.verify",
               "submission.create",
               "message.send",
-              "message.ack"
+              "message.ack",
+              "claim.acquire",
+              "claim.renew",
+              "claim.release",
+              "scope.approve",
+              "scope.revoke"
             ],
             "title": "Operation"
           },

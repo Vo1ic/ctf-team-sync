@@ -773,7 +773,8 @@ async function liveUpdates(api) {
             changes.add("stalled");
           if (collection) changes.add(collection);
           if (entity === "message") changes.add("outbox");
-          if (entity === "repo") research.stale = true;
+          if (["repo", "claim", "scope"].includes(entity))
+            research.stale = true;
           if (event.type.startsWith("artifact.review.")) changes.add("tasks");
           if (event.type === "flag.verify") changes.add("verifications");
           if (/^task\.(join|leave|join_many)$/.test(event.type))
@@ -5850,15 +5851,26 @@ async function loadResearch() {
   const api = state.api;
   try {
     const query = encodeURIComponent(research.path);
-    const [info, tree, records, tools, history] = await Promise.all([
-      api.get("repo"),
-      api.get(`repo/tree?path=${query}`),
-      api.get("repo/records"),
-      api.get("repo/tools"),
-      api.get("repo/history?limit=15"),
-    ]);
+    const [info, tree, records, tools, history, claims, context] =
+      await Promise.all([
+        api.get("repo"),
+        api.get(`repo/tree?path=${query}`),
+        api.get("repo/records"),
+        api.get("repo/tools"),
+        api.get("repo/history?limit=15"),
+        api.get("claims"),
+        api.get("agent-context?limit=1&max_chars=4000"),
+      ]);
     if (api !== state.api) return;
-    research.data = { info, tree, records, tools, history };
+    research.data = {
+      info,
+      tree,
+      records,
+      tools,
+      history,
+      claims,
+      projectState: context.project_state || {},
+    };
     research.error = "";
   } catch (error) {
     if (api !== state.api) return;
@@ -5940,6 +5952,106 @@ function decideTool(tool, decision) {
     {
       hint: "Рішення діє лише для поточного вмісту: будь-яка зміна скрипта скине статус.",
     },
+  );
+}
+
+function decideScope(approve) {
+  openForm(
+    approve ? "Підтвердити scope" : "Відкликати підтвердження scope",
+    [
+      field("note", "Що саме дозволено (цілі, сервіси, строки)", {
+        type: "textarea",
+        required: approve,
+        maxlength: 500,
+      }),
+    ],
+    approve ? "Підтвердити" : "Відкликати",
+    async (values) => {
+      await state.api.command(approve ? "scope.approve" : "scope.revoke", {
+        note: values.note || "",
+      });
+      research.stale = true;
+      notify(
+        approve
+          ? "Scope підтверджено: агенти бачать це в project_state"
+          : "Підтвердження scope знято",
+      );
+      renderPage();
+    },
+    {
+      hint: "Поки scope не підтверджено, агенти за правилами не виконують дій проти цілі.",
+    },
+  );
+}
+
+function scopePanel(projectState) {
+  if (projectState.scope_approved === undefined) return null;
+  const mayDecide = canVerify() && state.actor.kind === "human";
+  if (!projectState.scope_approved)
+    return panel(
+      "Scope не підтверджено",
+      el(
+        "div",
+        {},
+        el(
+          "p",
+          {},
+          "Агенти не виконують дій проти цілі, доки людина не підтвердить, що саме дозволено.",
+        ),
+        mayDecide &&
+          button("Підтвердити scope", () => decideScope(true), {
+            tone: "primary small",
+          }),
+      ),
+    );
+  const info = projectState.scope || {};
+  return panel(
+    "Scope підтверджено",
+    el(
+      "div",
+      {},
+      metadata(
+        info.by && `хто: ${info.by}`,
+        info.at && date(info.at),
+        info.note,
+      ),
+      mayDecide &&
+        button("Відкликати", () => decideScope(false), {
+          tone: "ghost small",
+        }),
+    ),
+  );
+}
+
+function claimsPanel(claims) {
+  return panel(
+    `Напрямки в роботі (${claims.length})`,
+    claims.length
+      ? el(
+          "div",
+          { class: "task-list" },
+          claims.map((claim) =>
+            el(
+              "article",
+              { class: "repo-row" },
+              badge(
+                claim.mine ? "ваш" : "зайнято",
+                claim.mine ? "green" : "blue",
+              ),
+              el("strong", {}, claim.name),
+              metadata(
+                el("span", {}, actorRef(claim.holder_id)),
+                `ще ${Math.ceil(claim.expires_in_seconds / 60)} хв`,
+                claim.note,
+              ),
+            ),
+          ),
+        )
+      : el(
+          "p",
+          { class: "muted" },
+          "Зайнятих напрямків немає. Агент бере напрямок через claim_direction перед дорогою чи спільною роботою.",
+        ),
   );
 }
 
@@ -6088,6 +6200,8 @@ function researchPage() {
         { tone: "secondary small" },
       ),
     ),
+    scopePanel(data.projectState),
+    claimsPanel(data.claims.items),
     panel(
       `Файли${research.path ? ` · ${research.path}` : ""}`,
       el(

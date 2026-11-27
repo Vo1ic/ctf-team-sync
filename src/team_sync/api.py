@@ -523,6 +523,11 @@ def create_app(settings: Settings | None = None):
         )
 
     # ----- research repository ----------------------------------------------------------
+    @app.get("/api/v1/projects/{project_id}/claims")
+    def claims(project_id: s.ID, token: Token):
+        """Directions currently held by participants (name, holder, expiry)."""
+        return core.list_claims(project_id, token)
+
     @app.get("/api/v1/projects/{project_id}/repo")
     def repo_info(project_id: s.ID, token: Token):
         """Head, your pushable branch, layout and limits of the research repository."""

@@ -1823,6 +1823,29 @@ test("research page shows the repository read-only and lets a person verify a to
   await expect(
     page.getByRole("heading", { name: "Дослідження", exact: true }),
   ).toBeVisible();
+  await expect(page.locator("body")).toContainText("Scope не підтверджено");
+  await expect(page.locator("body")).toContainText("Зайнятих напрямків немає");
+  await page.getByRole("button", { name: "Підтвердити scope" }).click();
+  await page
+    .locator("#modal")
+    .getByLabel(/Що саме дозволено/)
+    .fill("Лише лабораторний хост на час тесту");
+  await page
+    .locator("#modal")
+    .getByRole("button", { name: "Підтвердити", exact: true })
+    .click();
+  await expect(page.locator("body")).toContainText("Scope підтверджено");
+  await request.post(`${base}/commands`, {
+    headers: { Authorization: `Bearer ${agent.token}` },
+    data: {
+      operation: "claim.acquire",
+      arguments: { name: "tunnel", note: "shared session" },
+      idempotency_key: randomUUID(),
+    },
+  });
+  await expect(page.locator(".repo-row", { hasText: "tunnel" })).toBeVisible({
+    timeout: 15000,
+  });
   await expect(page.locator("body")).toContainText("git clone");
   await expect(page.locator("body")).not.toContainText(ctf.token);
   await expect(page.locator("body")).not.toContainText(agent.token);

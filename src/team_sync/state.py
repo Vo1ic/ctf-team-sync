@@ -1,5 +1,6 @@
 """Project-level work state: the one place that says "everything is solved, stop"."""
 
+import hashlib
 from datetime import timedelta
 
 from sqlalchemy import func, select
@@ -9,10 +10,26 @@ from team_sync import models as m
 REVIEW_EVERY = timedelta(minutes=30)
 REVIEW_PREFIX = "REVIEW:"
 
+SCOPE_TEXT = (
+    "Scope ще не підтверджено людиною. До підтвердження не виконуй жодних дій проти цілі: "
+    "лише читай, плануй і готуй; питай людину, що саме дозволено."
+)
+
+CHANGED_TEXT = (
+    "Правила проєкту змінено після того, як людина підтвердила scope: потрібне нове "
+    "підтвердження. До нього не виконуй дій проти цілі."
+)
+
 STOP_TEXT = (
     "Усі завдання розв'язано й флаги підтверджено. Не беріть і не приєднуйтесь до нових "
     "робіт: завершіть або відпустіть те, що тримаєте, опублікуйте підсумок і зупиніться."
 )
+
+
+def scope_digest(project):
+    """What the person agreed to: the project's rules and briefing at that moment."""
+    text = f"{project.rules or ''}\x00{project.briefing or ''}"
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def project_state(db, project):
@@ -66,4 +83,22 @@ def project_state(db, project):
     }
     if stop:
         state["instruction"] = STOP_TEXT
+    gate = project.profile == "research" or bool((project.capabilities or {}).get("scope_gate"))
+    if gate:
+        given = project.scope_approved_at is not None
+        approved = given and project.scope_rules_digest == scope_digest(project)
+        state["scope_approved"] = approved
+        if given and not approved:
+            state["scope_instruction"] = CHANGED_TEXT
+        if approved:
+            approver = db.scalar(
+                select(m.Actor.name).where(m.Actor.id == project.scope_approved_by_id)
+            )
+            state["scope"] = {
+                "by": approver,
+                "at": project.scope_approved_at.isoformat(),
+                "note": project.scope_note or "",
+            }
+        elif not given:
+            state["scope_instruction"] = SCOPE_TEXT
     return state

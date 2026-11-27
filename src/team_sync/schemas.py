@@ -438,6 +438,42 @@ class MessageCreate(Input):
     expires_at: AwareDatetime | None = None
     reply_to_id: ID | None = None
     deduplicate: bool = True
+    summary: Annotated[str, Field(max_length=200)] = Field(
+        default="", description="One-line TL;DR shown instead of the long body in digests"
+    )
+    refs: list[ID] = Field(
+        default_factory=list,
+        max_length=5,
+        description="Finding ids this message is about; the finding is the source of truth",
+    )
+
+
+class ClaimAcquire(Input):
+    """Take a named direction so nobody else starts it meanwhile."""
+
+    name: Annotated[str, Field(min_length=3, max_length=120, pattern=r"\S")] = Field(
+        description='e.g. "tunnel", "full TCP scan", "hypothesis:sqli-login"'
+    )
+    ttl_seconds: int = Field(default=1800, ge=60, le=14400)
+    note: Annotated[str, Field(max_length=300)] = ""
+    task_id: ID | None = None
+
+
+class ClaimRenew(Input):
+    expected_version: Version
+    ttl_seconds: int = Field(default=1800, ge=60, le=14400)
+    note: Annotated[str, Field(max_length=300)] | None = None
+
+
+class ClaimRelease(Input):
+    expected_version: Version
+    note: Annotated[str, Field(max_length=300)] = ""
+
+
+class ScopeDecision(Input):
+    note: Annotated[str, Field(max_length=500)] = Field(
+        default="", description="What exactly is authorised (targets, services, window)"
+    )
 
 
 class MessageAck(Input):
@@ -495,6 +531,11 @@ class AgentAction(Input):
         "submission.create",
         "message.send",
         "message.ack",
+        "claim.acquire",
+        "claim.renew",
+        "claim.release",
+        "scope.approve",
+        "scope.revoke",
     ]
     resource_id: ID | None = None
     arguments: dict = Field(default_factory=dict)
@@ -528,6 +569,8 @@ class AgentAction(Input):
                 "flag.verify",
                 "submission.create",
                 "message.ack",
+                "claim.renew",
+                "claim.release",
             }
             and self.resource_id is None
         ):
@@ -661,6 +704,7 @@ class SubmissionFields(Input):
 
 class MessageFields(Input):
     body: Body = None
+    summary: Annotated[str, Field(max_length=200)] = None
     kind: Literal["note", "question", "assignment", "status", "approval", "result"] = None
     priority: Literal["normal", "urgent"] = None
     task_id: ID | None = None

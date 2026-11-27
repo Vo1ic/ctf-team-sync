@@ -34,6 +34,18 @@ Team Sync rules that always apply:
   get_attention and get_context(since=<events_after of your previous get_context>). Read
   project_state, team (who is doing what now) and changes (what others did meanwhile)
   before starting a new step; do not repeat what another agent already did or is doing.
+- Directions: before anything expensive or exclusive (a long computation, a scan, a shared
+  session or tunnel, a hypothesis), call claim_direction("<short name>"); if it is held
+  (claim_held) take another direction or join the holder. Renew while you work, release
+  when done. The open hypotheses without a holder are the pool of work in a research
+  project: claim_direction("hypothesis:<id>") to take one.
+- If project_state.scope_approved is false, a person has not confirmed the scope yet: do
+  not act against the target, only read, plan and ask what is allowed.
+- Messages are for people and agents who must act or decide: put a one-line `summary` and
+  the finding id in `refs` instead of retelling findings; address questions to one
+  participant. Results and evidence belong in findings.
+- A script you ran more than once, or that others could use, belongs in tools/ with a
+  manifest (research projects): publish it instead of keeping it in your work folder.
 - project_state.stop=true (or a message that everything is solved) ends the work: take no
   new work, complete or release what you hold with a note, publish a final finding, write
   one write_log line and stop. Do not wait for a human to say so.
@@ -125,7 +137,8 @@ REVIEW is older) do a FULL REVIEW, not a quick look:
      now; duplicated or stalled directions; refuted ideas worth recording; what blocks the
      team; flag status; what must be decided by a human, and by when.
   c. Act on it: assign or message addressed participants briefly, create tasks or
-     hypotheses for uncovered directions, ask humans exact questions.
+     hypotheses for uncovered directions (check get_board.claims first so you do not send
+     two participants into the same one), ask humans exact questions.
   d. Publish the analysis as report_finding titled "REVIEW <UTC time>" and write ONE
      write_log line that starts with "REVIEW:" (it resets review_due).
 Never just wait: with nothing pending, read new findings and prepare the next review.

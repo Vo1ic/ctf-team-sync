@@ -9,6 +9,7 @@ for that owner's decision. The server never stores or forwards a command line.
 from sqlalchemy import func, select
 
 from team_sync import models as m
+from team_sync.claims import active_claims
 from team_sync.domain import fail, record
 from team_sync.state import project_state
 
@@ -622,6 +623,7 @@ class FleetOperations:
                 "server_time": now.isoformat(),
                 "event_seq": project.event_seq,
                 "project_state": project_state(db, project),
+                "claims": active_claims(db, project.id, now),
                 "challenges": [
                     {
                         "id": c.id,

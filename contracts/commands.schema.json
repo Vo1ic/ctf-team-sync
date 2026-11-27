@@ -1592,6 +1592,23 @@
         "default": true,
         "title": "Deduplicate",
         "type": "boolean"
+      },
+      "summary": {
+        "default": "",
+        "description": "One-line TL;DR shown instead of the long body in digests",
+        "maxLength": 200,
+        "title": "Summary",
+        "type": "string"
+      },
+      "refs": {
+        "description": "Finding ids this message is about; the finding is the source of truth",
+        "items": {
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+          "type": "string"
+        },
+        "maxItems": 5,
+        "title": "Refs",
+        "type": "array"
       }
     },
     "required": [

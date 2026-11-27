@@ -114,7 +114,13 @@ class EditingOperations:
             allowed = actor.id == item.actor_id
         elif actor.role == "observer":
             allowed = False
-        elif collection in {"projects", "verifications"}:
+        elif collection == "projects":
+            # Profile and capabilities decide which safeguards apply (scope gate, repository):
+            # an agent must not be able to switch them off.
+            allowed = lead and (
+                actor.kind == "human" or not {"profile", "capabilities"} & set(changes)
+            )
+        elif collection == "verifications":
             allowed = lead
         elif collection == "challenges":
             allowed = True
@@ -187,6 +193,8 @@ class EditingOperations:
             from team_sync.attention import message_budget
 
             message_budget(db, project, actor, changes.get("priority", item.priority))
+            if "body" in changes and "summary" not in changes:
+                changes["summary"] = ""  # a stale TL;DR must not outlive the text it summarised
             if changes.get("task_id"):
                 self.get(db, m.Task, project.id, changes["task_id"])
             item.fingerprint = None
@@ -438,7 +446,11 @@ class EditingOperations:
             item = self.editable(db, project, actor, collection, resource_id)
             if collection == "messages" and actor.id not in (item.sender_id, item.recipient_id):
                 if item.recipient_id is not None:
-                    fail(404, "not_found", "Message not found")
+                    fail(
+                        404,
+                        "not_addressed_to_you",
+                        "This message is addressed to someone else; its text is private",
+                    )
             stmt = select(m.Revision).where(
                 m.Revision.project_id == project.id,
                 m.Revision.collection == collection,

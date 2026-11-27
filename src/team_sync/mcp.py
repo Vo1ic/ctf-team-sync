@@ -1221,11 +1221,16 @@ async def send_message(
     group_key: str | None = None,
     reply_to_id: s.ID | None = None,
     expires_at: str | None = None,
+    summary: str = "",
+    refs: list[s.ID] | None = None,
 ) -> dict:
     """Send a typed message; exact repeats collapse for 60s. Use ISO timestamp for expiry.
 
     Use status+group_key for superseding progress updates, urgent for decisions/blockers.
     Prefer task.create/task.assign for actual assignments; a message alone creates no task.
+    Readers pay for every word: give a one-line `summary` (TL;DR, up to 200 chars) and put
+    the evidence in a finding, passing its id in `refs` (up to 5) instead of retelling it.
+    Address questions to one participant (recipient_id) rather than broadcasting them.
     """
     args = s.MessageCreate(
         body=body,
@@ -1236,10 +1241,94 @@ async def send_message(
         group_key=group_key,
         reply_to_id=reply_to_id,
         expires_at=expires_at,
+        summary=summary,
+        refs=refs or [],
     )
     return await command(
         s.AgentAction(
             operation="message.send",
+            arguments=args.model_dump(mode="json"),
+            idempotency_key=idempotency_key,
+        ),
+        ctx,
+    )
+
+
+@mcp.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
+async def claim_direction(
+    name: str,
+    idempotency_key: s.CommandKey,
+    ctx: Context,
+    ttl_minutes: int = 30,
+    note: str = "",
+    task_id: s.ID | None = None,
+) -> dict:
+    """Take a named direction for a while so nobody else starts it meanwhile.
+
+    Use it BEFORE anything expensive or exclusive: a long computation, a scan, a shared
+    session or tunnel, a hypothesis ("hypothesis:<record id>"). If it is already held you
+    get 409 claim_held with the holder, note and expiry: pick another direction, join their
+    work, or message them. Asking again for your own claim extends it. It expires by
+    itself (default 30 min, up to 240): renew_direction while you still work, release when
+    done. Held directions are in get_context.claims and get_board.claims.
+    """
+    args = s.ClaimAcquire(
+        name=name,
+        ttl_seconds=max(1, min(ttl_minutes, 240)) * 60,
+        note=note,
+        task_id=task_id,
+    )
+    return await command(
+        s.AgentAction(
+            operation="claim.acquire",
+            arguments=args.model_dump(mode="json", exclude_none=True),
+            idempotency_key=idempotency_key,
+        ),
+        ctx,
+    )
+
+
+@mcp.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
+async def renew_direction(
+    claim_id: s.ID,
+    expected_version: s.Version,
+    idempotency_key: s.CommandKey,
+    ctx: Context,
+    ttl_minutes: int = 30,
+    note: str | None = None,
+) -> dict:
+    """Extend a direction you hold (use the version from claim_direction or get_context)."""
+    args = s.ClaimRenew(
+        expected_version=expected_version,
+        ttl_seconds=max(1, min(ttl_minutes, 240)) * 60,
+        note=note,
+    )
+    return await command(
+        s.AgentAction(
+            operation="claim.renew",
+            resource_id=claim_id,
+            arguments=args.model_dump(mode="json", exclude_none=True),
+            idempotency_key=idempotency_key,
+        ),
+        ctx,
+    )
+
+
+@mcp.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
+async def release_direction(
+    claim_id: s.ID,
+    expected_version: s.Version,
+    idempotency_key: s.CommandKey,
+    ctx: Context,
+    note: str = "",
+) -> dict:
+    """Give a direction back as soon as you are done; the note (what you found, where it
+    stands) is shown to whoever looks at it next."""
+    args = s.ClaimRelease(expected_version=expected_version, note=note)
+    return await command(
+        s.AgentAction(
+            operation="claim.release",
+            resource_id=claim_id,
             arguments=args.model_dump(mode="json"),
             idempotency_key=idempotency_key,
         ),

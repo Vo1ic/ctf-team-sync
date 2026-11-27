@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from team_sync import models as m
 from team_sync import schemas as s
+from team_sync.claims import ClaimOperations
 from team_sync.domain import DomainError as DomainError
 from team_sync.domain import digest, fail, record
 from team_sync.editing import EditingOperations, flag_subject, receipt_stage
@@ -36,6 +37,7 @@ class Core(
     ReviewOperations,
     FleetOperations,
     RepoOperations,
+    ClaimOperations,
 ):
     def __init__(self, settings: Settings):
         self.settings = settings
@@ -275,7 +277,11 @@ class Core(
         with self.context(project_id, token) as (db, _, actor):
             message = self.get(db, m.Message, project_id, message_id)
             if message.recipient_id not in (None, actor.id):
-                fail(404, "not_found", "Message not found")
+                fail(
+                    404,
+                    "not_addressed_to_you",
+                    "This message is addressed to someone else; its text is private",
+                )
             receipt = db.get(m.Receipt, (project_id, message.id, actor.id))
             return {**record(message), "ack_stage": receipt_stage(receipt, message)}
 
@@ -328,6 +334,11 @@ class Core(
             "submission.create": (s.SubmissionCreate, self.create_submission, WRITE_ROLES),
             "message.send": (s.MessageCreate, self.send_message, WRITE_ROLES),
             "message.ack": (s.MessageAck, self.ack_message, WRITE_ROLES | {"observer"}),
+            "claim.acquire": (s.ClaimAcquire, self.acquire_claim, WRITE_ROLES),
+            "claim.renew": (s.ClaimRenew, self.renew_claim, WRITE_ROLES),
+            "claim.release": (s.ClaimRelease, self.release_claim, WRITE_ROLES),
+            "scope.approve": (s.ScopeDecision, self.approve_scope, LEAD_ROLES),
+            "scope.revoke": (s.ScopeDecision, self.revoke_scope, LEAD_ROLES),
         }
         schema, handler, roles = handlers[operation]
         data = schema.model_validate(arguments)
@@ -358,6 +369,8 @@ class Core(
                 "expires_at": None,
                 "reply_to_id": None,
                 "deduplicate": True,
+                "summary": "",
+                "refs": [],
             },
         }.get(operation, {})
         for field, default in defaults.items():
@@ -729,7 +742,11 @@ class Core(
     def ack_message(self, db, project, actor, data, resource_id):
         message = self.get(db, m.Message, project.id, resource_id)
         if message.recipient_id not in (None, actor.id):
-            fail(404, "not_found", "Message not found")
+            fail(
+                404,
+                "not_addressed_to_you",
+                "This message is addressed to someone else; its text is private",
+            )
         if data.expected_version is not None:
             self.check_version(message, data.expected_version)
         elif message.version > 1:

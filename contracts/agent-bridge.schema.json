@@ -63,7 +63,12 @@
             "flag.verify",
             "submission.create",
             "message.send",
-            "message.ack"
+            "message.ack",
+            "claim.acquire",
+            "claim.renew",
+            "claim.release",
+            "scope.approve",
+            "scope.revoke"
           ],
           "title": "Operation",
           "type": "string"

@@ -8,6 +8,7 @@ from typing import get_args
 from sqlalchemy import and_, case, func, or_, select
 
 from team_sync import models as m
+from team_sync.claims import active_claims
 from team_sync.core import record
 from team_sync.editing import receipt_stage
 from team_sync.onboarding import participants
@@ -261,6 +262,14 @@ def workspace(core, db, project, actor, query):
         {**item, "body": clip(item["body"]), "resource": f"messages/{item['id']}"}
         for item in pending["items"]
     ]
+    # The full inbox is get_attention's job; here only a cheap digest, so a reader does
+    # not pay for the same messages twice.
+    for item in pending["items"]:
+        item["body"] = item.get("summary") or clip(item["body"], 100)
+    if len(pending["items"]) > 3 or pending.get("has_more"):
+        pending["see"] = "get_attention (full list, acknowledge there)"
+        pending["has_more"] = True
+    pending["items"] = pending["items"][:3]
     pending.pop("policy", None)
     pending.pop("server_time", None)
     pending.pop("events_after", None)
@@ -430,6 +439,11 @@ def workspace(core, db, project, actor, query):
         "self": me,
         "project_state": project_state(db, project),
         "team": team,
+        **(
+            {"claims": claims[:30], **({"claims_more": True} if len(claims) > 30 else {})}
+            if (claims := active_claims(db, project.id, timestamp, actor.id, limit=31))
+            else {}
+        ),
         **({"changes": changes} if changes is not None else {}),
         "events_after": project.event_seq,
         "scope": {"challenge_id": challenge_id, "task_id": query.task_id},
@@ -495,11 +509,20 @@ def workspace(core, db, project, actor, query):
             result["changes"] = result["changes"][:8]
     if oversize():
         state = result["project_state"]
-        result["project_state"] = {"work_state": state["work_state"], "stop": state["stop"]}
+        result["project_state"] = {
+            key: state[key] for key in ("work_state", "stop", "scope_approved") if key in state
+        }
         result["team"] = []
+        if "claims" in result:
+            result["claims"] = result["claims"][:5]
         if "changes" in result:
             result["changes"] = result["changes"][:3]
             result["truncated"] = True
+    if oversize():
+        # Tiny budgets: the full operation list is the biggest fixed block; command_contracts
+        # has the rest, and every section still keeps its items.
+        result["allowed_operations"] = result["allowed_operations"][:14]
+        result["allowed_operations_truncated"] = True
     # 2) Drop items from the least important sections, keeping one per non-empty section.
     for keep in (1, 0):
         for name in reversed(content):
@@ -516,6 +539,8 @@ def workspace(core, db, project, actor, query):
         result["truncated_sections"] = sorted(
             shrunk | {name for name, block in content.items() if block.get("omitted")}
         )
+        if oversize():  # a hint is not worth breaking the caller's budget
+            result.pop("truncated_sections")
     # Arbitrary project capability names can be large; do not let them defeat the budget.
     if len(json.dumps(result, ensure_ascii=False, indent=2)) > query.max_chars:
         result["project"]["capabilities"] = {"flags": bool(project.capabilities.get("flags"))}
@@ -524,6 +549,10 @@ def workspace(core, db, project, actor, query):
         result["project"]["name"] = clip(project.name, 40)
         result["self"]["name"] = clip(actor.name, 40)
         result["self"]["capabilities"] = []
+        result["truncated"] = True
+    if oversize() and "claims" in result:
+        # Claims are long free text; at a tiny budget say so instead of overflowing.
+        result["claims_omitted"] = len(result.pop("claims"))
         result["truncated"] = True
     return result
 
@@ -544,7 +573,11 @@ def resource(core, db, project, actor, collection, resource_id, offset=0, limit=
     ):
         from team_sync.core import fail
 
-        fail(404, "not_found", "Message not found")
+        fail(
+            404,
+            "not_addressed_to_you",
+            "This message is addressed to someone else; its text is private",
+        )
     value = record(item)
     if collection == "messages":
         receipt = db.get(m.Receipt, (project.id, item.id, actor.id))

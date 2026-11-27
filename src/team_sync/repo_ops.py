@@ -2,7 +2,7 @@
 
 import json
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from team_sync import models as m
 from team_sync import repo as git
@@ -171,7 +171,8 @@ class RepoOperations:
         if found is None:
             fail(404, "not_found", f"{path} does not exist on main")
         found["content"] = found["content"].decode("utf-8", "replace")
-        found["head"] = repo.head()
+        # `blob` is the file's version (pass it as expected_blob); `main_commit` is the repo head.
+        found["main_commit"] = found["head"] = repo.head()  # `head` kept for older clients
         return found
 
     @as_http_error
@@ -190,10 +191,28 @@ class RepoOperations:
             query = select(m.RepoRecord).where(m.RepoRecord.project_id == project_id)
             if kind:
                 query = query.where(m.RepoRecord.kind == kind)
+            else:  # the README stubs of every folder are not records
+                query = query.where(m.RepoRecord.kind != "document")
             if status:
                 query = query.where(m.RepoRecord.status == status)
-            rows = db.scalars(query.order_by(m.RepoRecord.path).limit(500))
-            return {"items": [record(row) for row in rows]}
+            rows = list(db.scalars(query.order_by(m.RepoRecord.path).limit(500)))
+            from team_sync.claims import active_claims
+
+            now = db.scalar(select(func.clock_timestamp()))
+            held = {c["name"].casefold(): c for c in active_claims(db, project_id, now)}
+            items = []
+            for row in rows:
+                item = record(row)
+                claim = (
+                    held.get(f"hypothesis:{row.record_id}".casefold())
+                    if row.kind == "hypothesis"
+                    else None
+                )
+                if claim:
+                    item["claimed_by"] = claim["holder"]
+                    item["claim_expires_in_seconds"] = claim["expires_in_seconds"]
+                items.append(item)
+            return {"items": items}
 
     # ----- writing -------------------------------------------------------------------
     @as_http_error

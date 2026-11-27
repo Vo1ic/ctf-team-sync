@@ -36,6 +36,8 @@ def create_message(core, db, project, actor, data):
         core.get(db, m.Task, project.id, data.task_id)
     if data.expires_at and data.expires_at <= timestamp:
         fail(422, "message_expired", "Expiration must be in the future")
+    for finding_id in data.refs:
+        core.get(db, m.Finding, project.id, finding_id)
     parent_id, depth = data.reply_to_id, 0
     while parent_id:
         parent = core.get(db, m.Message, project.id, parent_id)
@@ -46,6 +48,9 @@ def create_message(core, db, project, actor, data):
             fail(409, "reply_limit", "Summarize this thread before starting a new exchange")
     message_budget(db, project, actor, data.priority)
     values = data.model_dump(mode="json", exclude={"deduplicate"})
+    for field in ("summary", "refs"):  # new fields: absent when empty, as before
+        if not values.get(field):
+            values.pop(field, None)
     fingerprint = digest(json.dumps(values, sort_keys=True, ensure_ascii=False))
     if data.deduplicate:
         previous = db.scalar(
