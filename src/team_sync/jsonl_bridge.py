@@ -63,7 +63,9 @@ class JSONLBridge:
         if method == "messages/outbox":
             return self.receiver.request("GET", "outbox", params=params.model_dump())
         if method == "messages/attention":
-            return self.receiver.request("GET", "attention", params=params.model_dump())
+            return self.receiver.request(
+                "GET", "attention", params=params.model_dump(mode="json", exclude_none=True)
+            )
         if method == "journal/read":
             return self.receiver.request(
                 "GET", "journal", params=params.model_dump(exclude_none=True)

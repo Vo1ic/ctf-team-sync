@@ -832,6 +832,12 @@
         ],
         "title": "Priority",
         "type": "string"
+      },
+      "allow_duplicate": {
+        "default": false,
+        "description": "Ask even though a similar question was already answered lately",
+        "title": "Allow Duplicate",
+        "type": "boolean"
       }
     },
     "required": [
@@ -1592,6 +1598,21 @@
         "default": true,
         "title": "Deduplicate",
         "type": "boolean"
+      },
+      "audience": {
+        "anyOf": [
+          {
+            "maxLength": 140,
+            "minLength": 3,
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "Instead of recipient_id: task:<id> (everyone on it), claim:<name> (holders of that direction), role:coordinator|worker|agents|humans|experts",
+        "title": "Audience"
       },
       "summary": {
         "default": "",

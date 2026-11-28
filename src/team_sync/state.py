@@ -20,6 +20,12 @@ CHANGED_TEXT = (
     "підтвердження. До нього не виконуй дій проти цілі."
 )
 
+PAUSE_TEXT = (
+    "Людина призупинила роботу: закінчи поточний атомарний крок, опублікуй знахідки й файл "
+    "стану (notes/handoff/<позивний>.md), звільни напрямки й чекай через await_work, поки "
+    "паузу не знімуть. Нових дій проти цілі не починай."
+)
+
 STOP_TEXT = (
     "Усі завдання розв'язано й флаги підтверджено. Не беріть і не приєднуйтесь до нових "
     "робіт: завершіть або відпустіть те, що тримаєте, опублікуйте підсумок і зупиніться."
@@ -83,6 +89,18 @@ def project_state(db, project):
     }
     if stop:
         state["instruction"] = STOP_TEXT
+    if project.paused:
+        state["work_state"] = "paused"
+        state["paused"] = True
+        state["pause_instruction"] = PAUSE_TEXT
+    if project.notice_at is not None:
+        who = db.scalar(select(m.Actor.name).where(m.Actor.id == project.notice_by_id))
+        state["notice"] = {
+            "text": project.notice_text,
+            "at": project.notice_at.isoformat(),
+            "by": who,
+            "pause": bool(project.paused),
+        }
     gate = project.profile == "research" or bool((project.capabilities or {}).get("scope_gate"))
     if gate:
         given = project.scope_approved_at is not None

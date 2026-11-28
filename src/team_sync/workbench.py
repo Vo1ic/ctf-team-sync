@@ -146,6 +146,10 @@ def minimal(value):
             result[key] = clip(result[key], 80)
     if isinstance(result.get("participants"), list):
         result["participants"] = [entry["name"] for entry in result["participants"]][:6]
+    if "sender_id" in value:  # a message: without a gist the reader must open it to judge it
+        gist = value.get("summary") or clip(value.get("body") or "", 80)
+        if gist:
+            result["gist"] = gist
     return result
 
 
@@ -510,8 +514,15 @@ def workspace(core, db, project, actor, query):
     if oversize():
         state = result["project_state"]
         result["project_state"] = {
-            key: state[key] for key in ("work_state", "stop", "scope_approved") if key in state
+            key: state[key]
+            for key in ("work_state", "stop", "scope_approved", "paused")
+            if key in state
         }
+        if state.get("notice"):  # a person's words are never what gets cut
+            result["project_state"]["notice"] = {
+                **state["notice"],
+                "text": clip(state["notice"]["text"], 140),
+            }
         result["team"] = []
         if "claims" in result:
             result["claims"] = result["claims"][:5]

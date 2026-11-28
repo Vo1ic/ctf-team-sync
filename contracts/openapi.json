@@ -2088,6 +2088,25 @@
             }
           },
           {
+            "name": "since",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only messages created after this time (ISO 8601)",
+              "title": "Since"
+            },
+            "description": "Only messages created after this time (ISO 8601)"
+          },
+          {
             "name": "offset",
             "in": "query",
             "required": false,
@@ -2618,6 +2637,50 @@
               "type": "string",
               "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
               "title": "Artifact Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project_id}/signals": {
+      "get": {
+        "summary": "Signals",
+        "description": "Cheap status for frequent checks: unread/urgent, human notice, pause, stop.",
+        "operationId": "signals_api_v1_projects__project_id__signals_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+              "title": "Project Id"
             }
           }
         ],
@@ -3412,7 +3475,9 @@
               "claim.renew",
               "claim.release",
               "scope.approve",
-              "scope.revoke"
+              "scope.revoke",
+              "notice.post",
+              "notice.clear"
             ],
             "title": "Operation"
           },

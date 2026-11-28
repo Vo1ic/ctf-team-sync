@@ -117,7 +117,7 @@ def test_setup_flow_from_empty_server_to_workspace(
         monkeypatch, capsys, "--access-file", str(owner_file), "whoami", "--title"
     )
     assert code == 0, err
-    assert out.startswith("\033]0;Vo1ic · CTF Lviv 2026\007")
+    assert out.startswith("\033]0;CTF Lviv 2026 · Vo1ic\007")
     assert json.loads(out[out.index("{") :])["name"] == "Vo1ic"
 
     code, out, err = run_cli(

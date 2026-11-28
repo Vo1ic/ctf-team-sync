@@ -18,9 +18,9 @@ Preflight (always first):
   and ~/.config); tell the human, do not work, do not "fix" it yourself.
 - If whoami says you are a human identity (kind != agent), stop and say so: the session
   was configured with the wrong access file.
-- Say your callsign (the name from whoami) in your first message, run the printf from
-  whoami.set_terminal_title (the tab then reads "<project> · <callsign>"), and work only
-  under that identity.
+- Say your callsign (the name from whoami) in your first message, read terminal_title_set in
+  the whoami result (whoami itself sets the tab title "<project> · <callsign>"; if it is
+  false there is nothing for you to do about the title), and work only under that identity.
 """
 
 COMMON = """\
@@ -31,20 +31,32 @@ Team Sync rules that always apply:
   lease_expired); review = waits for a human to confirm the flag; done = finished.
   Your account role from whoami (worker, ...) only sets what you may write; the job of
   this session is defined by the prompt or profile that started you.
-- Stay in sync with the team: after every finding and at least every ~5 minutes call
+- Every tool result may carry `signals` (urgent or human messages, a notice, pause, stop,
+  a direction about to expire). Treat it as the top priority: read get_attention BEFORE your
+  next step; messages from people come first and override your plan. A signal that you
+  already handled is not repeated for a few minutes.
+- If project_state.paused is true (or signals.paused): finish the current atomic step,
+  publish findings and your handoff file, release directions, then call await_work and
+  take no new action until it returns reason="resumed".
+- Stay in sync with the team: after every finding and at least every ~3 minutes call
   get_attention and get_context(since=<events_after of your previous get_context>). Read
   project_state, team (who is doing what now) and changes (what others did meanwhile)
   before starting a new step; do not repeat what another agent already did or is doing.
 - Directions: before anything expensive or exclusive (a long computation, a scan, a shared
-  session or tunnel, a hypothesis), call claim_direction("<short name>"); if it is held
-  (claim_held) take another direction or join the holder. Renew while you work, release
+  session or tunnel, a hypothesis), call claim_direction("<short name>", resource="<the
+  shared thing: id, host, container>", kind="job" for a long process); if it is held
+  (claim_held) or overlaps another claim (claim_overlap) take another direction or join
+  the holder. Never pause or kill someone else's job without release_direction on their
+  claim (they are told) or a message to them. Renew while you work, release
   when done. The open hypotheses without a holder are the pool of work in a research
   project: claim_direction("hypothesis:<id>") to take one.
 - If project_state.scope_approved is false, a person has not confirmed the scope yet: do
   not act against the target, only read, plan and ask what is allowed.
 - Messages are for people and agents who must act or decide: put a one-line `summary` and
-  the finding id in `refs` instead of retelling findings; address questions to one
-  participant. Results and evidence belong in findings.
+  the finding id in `refs` instead of retelling findings; address a question to one
+  participant, or to a group with audience ("task:<id>", "claim:<name>", "role:coordinator",
+  "role:experts"), e.g. to whoever runs the job you depend on. Results and evidence belong
+  in findings.
 - A script you ran more than once, or that others could use, belongs in tools/ with a
   manifest (research projects): publish it instead of keeping it in your work folder.
 - project_state.stop=true (or a message that everything is solved) ends the work: take no
@@ -90,7 +102,8 @@ Repeat until a human tells you to stop or project_state.stop is true:
    addresses, URLs, paths, output, files, keys or flags, and never "solve this for me".
    Apply the answer to your own data yourself.
 7. Cannot finish? update_task(operation="release", reason=<handoff: what you learned>).
-8. Nothing to do: wait_events(timeout=25), then repeat.
+8. Nothing to do: await_work(role="worker") (it waits for you without costing tokens),
+   then repeat.
 """,
     },
     "expert": {
@@ -113,10 +126,19 @@ Repeat until a human tells you to stop or project_state.stop is true:
    question id.
 2. Read it: get_resource(collection="tasks", resource_id=<question id>). Nothing else
    is needed: no dossier, no artifacts, no other tools.
-3. answer_question(question_id, expected_version, answer, confidence): a clear,
-   educational explanation with the steps the asker can apply to their own data.
-   Honest confidence. Answer only what was asked; if you do not know, say so.
-4. No open questions: wait_events(timeout=25), then repeat.
+3. Make yourself visible: at the start and in every cycle call report_activity(
+   state="ready", detail="expert: answering questions", ttl_seconds=900), so askers see
+   get_board.experts_available=true. Then answer_question(question_id, expected_version,
+   answer, confidence), structured as: (a) the mechanism: why it behaves that way, what
+   the data or format looks like; (b) the realistic options, ranked, with trade-offs and
+   typical pitfalls; (c) how the asker can verify each step on their own side. Answer only
+   what was asked. Honest confidence; if you do not know, say so. If you can answer only
+   part of the question, say exactly which part you cannot cover and how to rephrase it
+   (for example to ask about the mechanism or the format instead), so the asker does not
+   have to guess and resend the same text.
+4. No open questions: await_work(role="expert", max_minutes=10): ONE call that waits
+   inside the tool and returns only when a question arrives (never loop wait_events: each
+   turn of this model is expensive). Pass after=<events_after of the last result>.
 """,
     },
     "coordinator": {
@@ -128,9 +150,11 @@ Repeat until a human tells you to stop or project_state.stop is true:
         "duty": """\
 You are the COORDINATOR of a CTF team in Team Sync (MCP "team-sync").
 
-Cadence. Stay responsive: get_attention and wait_events between passes, answer questions
-and requests promptly. Every 30 minutes (project_state.review_due is true, or the last
-REVIEW is older) do a FULL REVIEW, not a quick look:
+Cadence. Stay responsive: between passes call await_work(role="coordinator",
+max_minutes=5) (one call that waits inside the tool and returns on questions, messages or
+review_due), answer questions and requests promptly. Every 30 minutes
+(project_state.review_due is true, or the last REVIEW is older) do a FULL REVIEW, not a
+quick look:
   a. get_board, get_context(since=<cursor of your last review>), get_journal for the
      period, and in a research project repo_records + repo_search for new hypotheses,
      findings and tools.
@@ -155,10 +179,10 @@ Each pass:
    runner offers one (another person's machine needs that person's approval).
 4. You NEVER confirm or reject flags, approve hints or approve runs: ask the humans.
 5. write_log with a short summary of the pass.
-On duty: loop on get_attention and wait_events (short timeouts) so questions and requests
-are answered within a minute; do a pass when something changed and a full review when it
-is due, until a human tells you to stop or project_state.stop is true (then write a last
-summary).
+On duty: loop on await_work(role="coordinator", max_minutes=5) so questions and requests
+are answered promptly without spending tokens while idle; do a pass when something
+changed and a full review when it is due, until a human tells you to stop or
+project_state.stop is true (then write a last summary).
 """,
     },
 }

@@ -284,6 +284,10 @@ class QuestionAsk(Input):
     challenge_id: ID | None = None
     skills: list[Skill] = Field(default_factory=lambda: ["general"], min_length=1, max_length=4)
     priority: Literal["normal", "urgent"] = "normal"
+    allow_duplicate: bool = Field(
+        default=False,
+        description="Ask even though a similar question was already answered lately",
+    )
 
     @field_validator("question")
     @classmethod
@@ -438,6 +442,11 @@ class MessageCreate(Input):
     expires_at: AwareDatetime | None = None
     reply_to_id: ID | None = None
     deduplicate: bool = True
+    audience: Annotated[str, Field(min_length=3, max_length=140)] | None = Field(
+        default=None,
+        description="Instead of recipient_id: task:<id> (everyone on it), claim:<name> "
+        "(holders of that direction), role:coordinator|worker|agents|humans|experts",
+    )
     summary: Annotated[str, Field(max_length=200)] = Field(
         default="", description="One-line TL;DR shown instead of the long body in digests"
     )
@@ -457,6 +466,14 @@ class ClaimAcquire(Input):
     ttl_seconds: int = Field(default=1800, ge=60, le=14400)
     note: Annotated[str, Field(max_length=300)] = ""
     task_id: ID | None = None
+    resource: Annotated[str, Field(max_length=120)] = Field(
+        default="",
+        description="The shared thing (a hash, host, container): same resource = same claim",
+    )
+    kind: Literal["direction", "job"] = "direction"
+    allow_overlap: bool = Field(
+        default=False, description="Take it although a similar direction is held by someone"
+    )
 
 
 class ClaimRenew(Input):
@@ -468,6 +485,15 @@ class ClaimRenew(Input):
 class ClaimRelease(Input):
     expected_version: Version
     note: Annotated[str, Field(max_length=300)] = ""
+
+
+class NoticePost(Input):
+    text: Annotated[str, Field(min_length=1, max_length=500, pattern=r"\S")]
+    pause: bool = Field(default=False, description="Ask every agent to stop and hand over")
+
+
+class NoticeClear(Input):
+    note: Annotated[str, Field(max_length=200)] = ""
 
 
 class ScopeDecision(Input):
@@ -536,6 +562,8 @@ class AgentAction(Input):
         "claim.release",
         "scope.approve",
         "scope.revoke",
+        "notice.post",
+        "notice.clear",
     ]
     resource_id: ID | None = None
     arguments: dict = Field(default_factory=dict)
@@ -601,6 +629,9 @@ class SearchQuery(Input):
 
 
 class AttentionQuery(Input):
+    since: AwareDatetime | None = Field(
+        default=None, description="Only messages created after this time (ISO 8601)"
+    )
     offset: int = Field(default=0, ge=0, le=10000)
     limit: int = Field(default=20, ge=1, le=50)
     max_chars: ContextBudget = 12000

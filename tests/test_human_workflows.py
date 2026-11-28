@@ -374,8 +374,9 @@ def test_attention_dedup_status_expiry_privacy_and_fair_priority(client, project
         db.get(m.Message, expired["id"]).expires_at = datetime.now(UTC) - timedelta(seconds=1)
     attention = get(client, project, "attention", agent["token"], limit=4).json()
     assert attention["total"] == 7 and attention["has_more"]
-    assert attention["items"][1]["sender_id"] == peer["actor"]["id"]
-    assert attention["items"][3]["priority"] == "normal"
+    # A person's messages come first, then urgent, then newest first.
+    assert attention["items"][0]["sender_id"] == project["actor"]["id"]
+    assert attention["from_humans_total"] >= 1 and attention["urgent_total"] >= 1
     all_items = get(client, project, "attention", agent["token"]).json()["items"]
     assert private["id"] not in {item["id"] for item in all_items}
     latest = next(item for item in all_items if item["kind"] == "status")

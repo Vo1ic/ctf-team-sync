@@ -292,7 +292,13 @@ def test_connect_all_hosts_records_the_project_and_doctor_finds_wrong_pins(
     assert "no team-sync config" not in done.stdout.split("codex")[1].split("\n")[0]
     done = cli("--access-file", str(new), "connect", "--host", "all", "--dir", str(folder))
     assert done.returncode == 0, done.stderr
-    for relative in ("opencode.json", ".mcp.json", ".codex/config.toml", identity.MARKER):
+    for relative in (
+        "opencode.json",
+        ".mcp.json",
+        ".codex/config.toml",
+        identity.MARKER,
+        ".opencode/plugins/team-sync-title.js",
+    ):
         assert (folder / relative).exists(), relative
     assert "WARNING" in done.stdout and "codex" in done.stdout  # the parent pin is reported
     report = cli("doctor", "--dir", str(folder))

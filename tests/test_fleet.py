@@ -495,3 +495,66 @@ def test_board_says_when_nobody_can_answer_questions(client, project):
         client.get(f"/api/v1/projects/{project['project']['id']}/board", headers=headers(owner))
     )
     assert board["experts_available"] is False
+
+
+def test_experts_are_seen_when_they_announce_themselves_or_answer(client, project):
+    owner = project["token"]
+    board = lambda: ok(  # noqa: E731
+        client.get(f"/api/v1/projects/{project['project']['id']}/board", headers=headers(owner))
+    )
+    assert board()["experts_available"] is False and board()["experts"] == []
+    expert, pawn = enroll(client, project, "Zenit"), enroll(client, project, "Pawn")
+    ok(
+        execute(
+            client, project, "activity.report",
+            {"state": "ready", "detail": "expert: answering questions", "ttl_seconds": 600},
+            token=expert["token"],
+        )
+    )  # fmt: skip
+    after = board()
+    assert after["experts_available"] is True and after["experts"] == [expert["actor"]["name"]]
+    # An expert who did not announce but answers is recognised too.
+    other = enroll(client, project, "Quiet")
+    _, task = challenge_task(client, project, pawn["token"])
+    asked = ok(ask(client, project, pawn["token"], task, question="How do bit planes hide data?"))
+    claimed = ok(
+        execute(client, project, "task.claim", {"expected_version": 1}, asked["id"], other["token"])
+    )
+    ok(
+        execute(
+            client, project, "question.answer",
+            {"expected_version": claimed["version"], "answer": "Look at the least bit."},
+            asked["id"], other["token"],
+        )
+    )  # fmt: skip
+    assert {expert["actor"]["name"], other["actor"]["name"]} <= set(board()["experts"])
+
+
+def test_a_similar_answered_question_returns_that_answer_first(client, project):
+    pawn, mate, expert = (enroll(client, project, n) for n in ("Pawn", "Mate", "Expert"))
+    _, task = challenge_task(client, project, pawn["token"])
+    text = "How does a stack canary protect a function return address on the stack?"
+    first = ok(ask(client, project, pawn["token"], task, question=text))
+    claimed = ok(
+        execute(
+            client, project, "task.claim", {"expected_version": 1}, first["id"], expert["token"]
+        )
+    )
+    ok(
+        execute(
+            client, project, "question.answer",
+            {"expected_version": claimed["version"], "answer": "It is checked before returning."},
+            first["id"], expert["token"],
+        )
+    )  # fmt: skip
+    again = ask(client, project, mate["token"], task, question=text.replace("function", "routine"))
+    assert again.status_code == 409 and again.json()["code"] == "similar_answered"
+    similar = again.json()["similar"][0]
+    assert similar["id"] == first["id"] and "checked before returning" in similar["answer"]
+    forced = ask(
+        client, project, mate["token"], task,
+        question=text.replace("function", "routine"), allow_duplicate=True,
+    )  # fmt: skip
+    assert forced.status_code == 200
+    unrelated = ask(client, project, mate["token"], task, question="What is a Vigenere cipher?")
+    assert unrelated.status_code == 200

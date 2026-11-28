@@ -6,6 +6,8 @@ local configuration, and a run requested by anyone but the runner's human owner 
 for that owner's decision. The server never stores or forwards a command line.
 """
 
+import re
+
 from sqlalchemy import func, select
 
 from team_sync import models as m
@@ -51,6 +53,16 @@ class FleetOperations:
                     "duplicate_question",
                     "You already asked this question; wait for the answer",
                     existing_id=question.id,
+                )
+        if not data.allow_duplicate:
+            similar = self.similar_answered(db, project, text)
+            if similar:
+                fail(
+                    409,
+                    "similar_answered",
+                    "A similar question was already answered: reuse that answer, or resend "
+                    "with allow_duplicate=true if yours really differs.",
+                    similar=similar,
                 )
         if len(open_questions) >= MAX_OPEN_QUESTIONS:
             fail(
@@ -535,6 +547,79 @@ class FleetOperations:
 
     # ----- coordinator view --------------------------------------------------------------
 
+    @staticmethod
+    def question_words(text):
+        stop = {"the", "and", "for", "how", "what", "does", "with", "that", "this", "are", "can"}
+        words = re.findall(r"[a-zа-яіїєґ0-9]{3,}", text.casefold())
+        return {word for word in words if word not in stop}
+
+    def similar_answered(self, db, project, text, threshold=0.55):
+        """Recently answered questions (anyone's) that are close to this one."""
+        from datetime import timedelta
+
+        mine = self.question_words(text)
+        if len(mine) < 3:
+            return []
+        now = db.scalar(select(func.clock_timestamp()))
+        found = []
+        for task in db.scalars(
+            select(m.Task)
+            .where(
+                m.Task.project_id == project.id,
+                m.Task.kind == "question",
+                m.Task.status == "done",
+                m.Task.created_at > now - timedelta(hours=12),
+            )
+            .order_by(m.Task.created_at.desc())
+            .limit(300)
+        ):
+            theirs = self.question_words(task.description or task.title)
+            overlap = len(mine & theirs) / max(1, len(mine | theirs))
+            if overlap >= threshold:
+                found.append(
+                    {
+                        "id": task.id,
+                        "question": (task.description or task.title)[:200],
+                        "answer": (task.result or "")[:600],
+                        "similarity": round(overlap, 2),
+                    }
+                )
+        return sorted(found, key=lambda item: -item["similarity"])[:3]
+
+    def active_expert_ids(self, db, project_id, now):
+        names = {
+            a.id: a.name
+            for a in db.scalars(select(m.Actor).where(m.Actor.project_id == project_id))
+        }
+        wanted = set(self.active_experts(db, project_id, now, names.get))
+        return [actor_id for actor_id, name in names.items() if name in wanted]
+
+    def active_experts(self, db, project_id, now, name):
+        """Names of sessions answering questions: announced as ready experts (activity) or
+        answered a question in the last 30 minutes."""
+        from datetime import timedelta
+
+        found = {}
+        for entry in db.scalars(
+            select(m.Activity).where(
+                m.Activity.project_id == project_id,
+                m.Activity.state == "ready",
+                m.Activity.expires_at > now,
+            )
+        ):
+            if (entry.detail or "").casefold().startswith("expert") and name(entry.actor_id):
+                found[entry.actor_id] = name(entry.actor_id)
+        for actor_id in db.scalars(
+            select(m.Event.actor_id).where(
+                m.Event.project_id == project_id,
+                m.Event.type == "question.answer",
+                m.Event.created_at > now - timedelta(minutes=30),
+            )
+        ):
+            if name(actor_id):
+                found.setdefault(actor_id, name(actor_id))
+        return sorted(found.values())
+
     def board(self, project_id, token):
         """Whole team state in one bounded response, for coordinators and humans."""
         with self.context(project_id, token) as (db, project, _):
@@ -597,6 +682,7 @@ class FleetOperations:
                 }
 
             runners = list(db.scalars(select(m.Runner).where(m.Runner.project_id == project.id)))
+            expert_names = self.active_experts(db, project.id, now, name)
             runs = list(
                 db.scalars(
                     select(m.Run).where(
@@ -650,13 +736,16 @@ class FleetOperations:
                     for a in actors.values()
                     if a.active
                 ],
-                # Questions wait forever when nobody can answer: say so up front.
-                "experts_available": any(
+                # Questions wait forever when nobody can answer: say so up front. An expert is a
+                # runner profile, or a session that announced itself or answered lately.
+                "experts_available": bool(expert_names)
+                or any(
                     self._online(r, now)
                     and not r.paused
                     and any(p.get("answers_questions") for p in (r.profiles or []))
                     for r in runners
                 ),
+                "experts": expert_names,
                 "runners": [
                     {
                         "id": r.id,

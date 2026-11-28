@@ -101,6 +101,12 @@ def project(client):
 
 
 @pytest.fixture(autouse=True)
+def no_terminal_titles(monkeypatch):
+    # MCP bridges started by tests must not rename the developer's real terminal tab.
+    monkeypatch.setenv("TEAM_SYNC_NO_TITLE", "1")
+
+
+@pytest.fixture(autouse=True)
 def isolated_state(tmp_path, monkeypatch):
     # Identity pools and process locks of spawned MCP bridges stay inside the test.
     monkeypatch.setenv("TEAM_SYNC_STATE_DIR", str(tmp_path / "team-sync-state"))

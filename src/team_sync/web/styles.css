@@ -2387,3 +2387,35 @@ kbd {
 .repo-row > strong {
   margin-right: auto;
 }
+
+/* ----- project banners: scope, pause, a person's notice ----- */
+.project-banners {
+  display: grid;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+.project-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  padding: 10px 16px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+.project-banner span {
+  flex: 1 1 240px;
+}
+.project-banner.danger {
+  border-color: #c4504a;
+  background: rgba(196, 80, 74, 0.14);
+}
+.project-banner.warn {
+  border-color: #c79a2e;
+  background: rgba(199, 154, 46, 0.14);
+}
+.project-banner.info {
+  border-color: #4a8fc4;
+  background: rgba(74, 143, 196, 0.14);
+}

@@ -775,6 +775,7 @@ async function liveUpdates(api) {
           if (entity === "message") changes.add("outbox");
           if (["repo", "claim", "scope"].includes(entity))
             research.stale = true;
+          if (["notice", "scope", "message"].includes(entity)) signals.at = 0;
           if (event.type.startsWith("artifact.review.")) changes.add("tasks");
           if (event.type === "flag.verify") changes.add("verifications");
           if (/^task\.(join|leave|join_many)$/.test(event.type))
@@ -1297,6 +1298,14 @@ function renderPage() {
   };
   const [label, action] = actions[state.page] || [];
   pageAction.replaceChildren(
+    ...(canVerify() && state.actor.kind === "human"
+      ? [
+          button("Повідомити всіх", () => postNotice(), {
+            tone: "secondary",
+            symbol: "message",
+          }),
+        ]
+      : []),
     ...(canVerify() && state.page === "overview"
       ? [
           button("Налаштування CTF", () =>
@@ -1339,7 +1348,8 @@ function renderPage() {
     research: researchPage,
     prompts: promptsPage,
   }[state.page];
-  screen.replaceChildren(renderer());
+  refreshSignals();
+  screen.replaceChildren(...[projectBanner(), renderer()].filter(Boolean));
   clearTimeout(leaseTimer);
   const nextExpiry = Math.min(
     ...state.data.tasks
@@ -5955,6 +5965,126 @@ function decideTool(tool, decision) {
   );
 }
 
+// ----- project banner: scope, pause and a person's notice, on every page ------------------
+
+const signals = { data: null, at: 0, loading: false, project: null };
+
+function refreshSignals(force = false) {
+  const api = state.api;
+  if (!api) return;
+  if (signals.project !== api.projectId) {
+    // Another project in the same tab: never show the old one's banner.
+    Object.assign(signals, { data: null, at: 0, project: api.projectId });
+  }
+  if (signals.loading) return;
+  if (!force && Date.now() - signals.at < 30000) return;
+  signals.loading = true;
+  api
+    .get("signals")
+    .then((data) => {
+      if (api !== state.api || signals.project !== api.projectId) return;
+      const changed = JSON.stringify(data) !== JSON.stringify(signals.data);
+      signals.data = data;
+      if (changed) renderPage();
+    })
+    .catch(() => {})
+    .finally(() => {
+      signals.loading = false;
+      signals.at = Date.now();
+    });
+}
+
+function postNotice() {
+  openForm(
+    "Повідомлення всім агентам",
+    [
+      field("text", "Текст (його побачить кожен агент у кожній відповіді)", {
+        type: "textarea",
+        required: true,
+        maxlength: 500,
+      }),
+      field(
+        "pause",
+        "Призупинити роботу (агенти закінчать крок і чекатимуть)",
+        {
+          type: "checkbox",
+        },
+      ),
+    ],
+    "Надіслати",
+    async (values) => {
+      await state.api.command("notice.post", {
+        text: values.text,
+        pause: Boolean(values.pause),
+      });
+      refreshSignals(true);
+      notify(
+        values.pause
+          ? "Пауза: агенти побачать це в наступній відповіді"
+          : "Повідомлення закріплено для всіх агентів",
+      );
+    },
+    {
+      hint: "Також надсилається терміновим повідомленням. Знімається кнопкою у смузі зверху.",
+    },
+  );
+}
+
+async function clearNotice() {
+  await guarded(async () => {
+    await state.api.command("notice.clear", {});
+    refreshSignals(true);
+    notify("Знято: агенти можуть продовжувати");
+  });
+}
+
+function projectBanner() {
+  const data = signals.data;
+  if (!data || signals.project !== state.api?.projectId) return null;
+  const mayDecide = canVerify() && state.actor.kind === "human";
+  const rows = [];
+  if (data.paused)
+    rows.push(
+      el(
+        "div",
+        { class: "project-banner danger" },
+        el("strong", {}, "ПАУЗА"),
+        el("span", {}, data.notice?.text || "Роботу призупинено"),
+        mayDecide &&
+          button("Зняти паузу", () => clearNotice(), { tone: "primary small" }),
+      ),
+    );
+  else if (data.notice)
+    rows.push(
+      el(
+        "div",
+        { class: "project-banner info" },
+        el("strong", {}, "Повідомлення всім"),
+        el("span", {}, data.notice.text),
+        mayDecide &&
+          button("Зняти", () => clearNotice(), { tone: "secondary small" }),
+      ),
+    );
+  if (data.scope_approved === false)
+    rows.push(
+      el(
+        "div",
+        { class: "project-banner warn" },
+        el("strong", {}, "Scope не підтверджено"),
+        el(
+          "span",
+          {},
+          "Агенти не діють проти цілі. Повідомлення в чаті не рахується, потрібна кнопка.",
+        ),
+        mayDecide &&
+          button("Підтвердити scope", () => decideScope(true), {
+            tone: "primary small",
+          }),
+      ),
+    );
+  return rows.length ? el("div", { class: "project-banners" }, rows) : null;
+}
+
 function decideScope(approve) {
   openForm(
     approve ? "Підтвердити scope" : "Відкликати підтвердження scope",
@@ -5971,6 +6101,7 @@ function decideScope(approve) {
         note: values.note || "",
       });
       research.stale = true;
+      refreshSignals(true);
       notify(
         approve
           ? "Scope підтверджено: агенти бачать це в project_state"
@@ -6038,10 +6169,12 @@ function claimsPanel(claims) {
                 claim.mine ? "ваш" : "зайнято",
                 claim.mine ? "green" : "blue",
               ),
+              claim.kind === "job" && badge("обчислення"),
               el("strong", {}, claim.name),
               metadata(
                 el("span", {}, actorRef(claim.holder_id)),
                 `ще ${Math.ceil(claim.expires_in_seconds / 60)} хв`,
+                claim.resource && `ресурс: ${claim.resource}`,
                 claim.note,
               ),
             ),

@@ -133,3 +133,24 @@ def test_a_full_review_is_due_every_half_hour_and_resets_with_a_log(client, proj
     with engine.begin() as connection:
         connection.execute(text("update logs set created_at = created_at - interval '31 minutes'"))
     assert context(client, project, hrim["token"])["project_state"]["review_due"] is True
+
+
+def test_a_compact_context_keeps_a_gist_of_each_message(client, project):
+    hrim, iskra = enroll(client, project, "Hrim"), enroll(client, project, "Iskra")
+    for index in range(4):
+        body = f"Message {index} with a body long enough to be dropped at a tiny budget. " * 4
+        ok(
+            execute(
+                client, project, "message.send",
+                {"recipient_id": iskra["actor"]["id"], "body": body}, token=hrim["token"],
+            )
+        )  # fmt: skip
+    small = ok(
+        client.get(
+            root(project) + "/agent-context",
+            headers=headers(iskra["token"]),
+            params={"max_chars": 4000, "limit": 4},
+        )
+    )
+    items = small["sections"]["messages"]["items"]
+    assert items and all(item.get("gist") or item.get("body") for item in items)

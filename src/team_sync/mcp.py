@@ -4,10 +4,12 @@ The bridge resolves its identity lazily and re-reads the access file when it cha
 fixing a URL/port or switching projects never requires restarting the host session.
 """
 
+import functools
 import json
 import os
 import shlex
 import sys
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
@@ -18,7 +20,7 @@ from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
-from team_sync import identity
+from team_sync import identity, title
 from team_sync import schemas as s
 
 
@@ -112,12 +114,83 @@ mcp = FastMCP(
         "For corrections, get_resource and get_edit_contract, then edit_resource with the "
         "current version; get_edit_history preserves provenance. Edited messages require "
         "expected_version when acknowledging. Upload new file bytes with supersedes_id. "
+        "await_work blocks inside the tool until something needs you (cheap while idle); "
         "wait_events waits cooperatively; it cannot interrupt or awaken your host. "
         "Event cursors are separate from bootstrap; start at 0 for a full replay."
     ),
     lifespan=lifespan,
     log_level="WARNING",
 )
+
+
+NO_SIGNALS = {"await_work", "wait_events", "get_attention", "inbox", "outbox", "get_journal"}
+
+
+def tool(*args, **kwargs):
+    """Like mcp.tool, but every dict result may carry `signals`: what needs the agent now
+    (urgent message, a person's notice, pause, stop). It costs the model nothing extra and
+    makes frequent status checks automatic."""
+    register = mcp.tool(*args, **kwargs)
+
+    def decorate(fn):
+        @functools.wraps(fn)
+        async def inner(*a, **k):
+            out = await fn(*a, **k)
+            ctx = k.get("ctx") or next((x for x in a if isinstance(x, Context)), None)
+            if isinstance(out, dict) and ctx is not None and fn.__name__ not in NO_SIGNALS:
+                found = await signals_for(ctx)
+                if found:
+                    out["signals"] = found
+            return out
+
+        return register(inner)
+
+    return decorate
+
+
+async def signals_for(ctx):
+    current = bridge(ctx)
+    state = current.__dict__.setdefault("signal_state", {"checked": 0.0, "sig": None, "sent": 0.0})
+    now = time.monotonic()
+    if now - state["checked"] < 15:
+        return None
+    state["checked"] = now
+    try:
+        data = await get(ctx, "signals")
+    except Exception:  # noqa: BLE001 - signals are a courtesy, never a reason to fail a tool
+        return None
+    important = {}
+    if data.get("paused"):
+        important["paused"] = True
+    if data.get("notice"):
+        important["notice"] = data["notice"]
+    if data.get("stop"):
+        important["stop"] = True
+    if data.get("from_humans"):
+        important["from_humans"] = data["from_humans"]
+    if data.get("urgent"):
+        important["urgent"] = data["urgent"]
+    if important.get("from_humans") or important.get("urgent"):
+        important["newest"] = data.get("newest")
+    if data.get("my_claims_expiring"):
+        important["my_claims_expiring"] = data["my_claims_expiring"]
+    if data.get("review_due"):
+        important["review_due"] = True
+    if data.get("scope_approved") is False:
+        important["scope_approved"] = False
+    if not important:
+        state["sig"] = None
+        return None
+    signature = json.dumps(important, sort_keys=True)
+    if signature == state["sig"] and now - state["sent"] < 180:
+        return None  # already told; repeat only as a reminder every few minutes
+    state["sig"], state["sent"] = signature, now
+    important["next"] = (
+        "Pause: finish the current atomic step, hand over, then await_work"
+        if important.get("paused")
+        else "Read get_attention now (messages from people first) before your next step"
+    )
+    return important
 
 
 def bridge(ctx: Context) -> Bridge:
@@ -194,10 +267,26 @@ def result(response):
             "check the server and fix url in the access file (no restart needed).",
             "invalid_credential": "The credential was revoked or the access file is stale; "
             "fix the access file and call whoami.",
-        }.get(
-            code,
-            "Retry an uncertain mutation with the same key and arguments; otherwise read context.",
-        )
+            "claim_held": "Take another direction, join the holder's work, or message the "
+            "holder (see holder/note/expires_at in this error).",
+            "claim_expired": "Acquire the direction again with claim_direction.",
+            "stale_file": "Read the file again (repo_read), merge your change into the newest "
+            "version and write with its blob.",
+            "similar_answered": "Reuse the answer in `similar`; resend with allow_duplicate=true "
+            "only if your question really differs.",
+            "not_addressed_to_you": "That message is private to others; use get_attention for "
+            "yours.",
+            "project_mismatch": "Stop: this session serves another project. Tell the human.",
+        }.get(code)
+        if recovery is None:
+            read = response.request is not None and response.request.method in {"GET", "HEAD"}
+            recovery = (
+                "A read has no command key to retry: check the id/path in `detail` (list_items, "
+                "search, repo_tree) and ask again."
+                if read
+                else "Retry an uncertain mutation with the same key and arguments; otherwise "
+                "read context."
+            )
         body = {
             "status": response.status_code,
             "code": code,
@@ -209,19 +298,32 @@ def result(response):
     return response.json()
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+@tool(annotations=ToolAnnotations(readOnlyHint=True))
 async def whoami(ctx: Context, refresh: bool = False) -> dict:
     """Show which Team Sync identity, project and server this session uses.
 
-    Put terminal_title into your terminal/tab title (run set_terminal_title) so people can
-    tell agents apart. refresh=true re-reads the access file and re-resolves the identity.
+    whoami sets the terminal tab title ("<project> · <callsign>") itself so people can tell
+    agents apart; terminal_title_set says whether it reached a terminal. refresh=true
+    re-reads the access file and re-resolves the identity.
     """
     current = bridge(ctx)
     await current.connect(force=refresh)
-    return current.resolved.public()
+    info = current.resolved.public()
+    # The tab title of the host's terminal: only this process can reach it (see title.py).
+    device = title.set_title(current.resolved.terminal_title)
+    title.remember(current.resolved.terminal_title, device or title.host_tty())
+    info["terminal_title_set"] = bool(device)
+    if not device:
+        # Nothing reachable from here (no terminal behind this host): do not offer a command
+        # that only prints into the tool's captured output.
+        info.pop("set_terminal_title", None)
+        info["terminal_title_note"] = (
+            "The tab/session title cannot be set from this host; nothing to do about it."
+        )
+    return info
 
 
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=False))
+@tool(annotations=ToolAnnotations(destructiveHint=False))
 async def join_team(
     human_name: s.Title,
     ctx: Context,
@@ -256,19 +358,19 @@ async def join_team(
     return {"you": current.resolved.public(), "ctf_md": joined["briefing"]}
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+@tool(annotations=ToolAnnotations(readOnlyHint=True))
 async def get_briefing(ctx: Context) -> dict:
     """Read CTF.md: what this CTF is, how the team works and mandatory rules (no hints)."""
     return await get(ctx, "briefing")
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+@tool(annotations=ToolAnnotations(readOnlyHint=True))
 async def bootstrap(ctx: Context) -> dict:
     """Get project rules, your identity, and initial task/actor pages (up to 100 each)."""
     return result(await request(ctx, "GET", "snapshot"))
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+@tool(annotations=ToolAnnotations(readOnlyHint=True))
 async def list_items(
     collection: Literal[
         "actors",
@@ -327,13 +429,13 @@ async def list_items(
     return data
 
 
-@mcp.tool()
+@tool()
 async def command(action: s.AgentAction, ctx: Context) -> dict:
     """Execute a typed project command. Inspect command_contracts for operation arguments."""
     return result(await request(ctx, "POST", "commands", json=action.model_dump(mode="json")))
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+@tool(annotations=ToolAnnotations(readOnlyHint=True))
 async def command_contracts(operation: str | None = None) -> dict:
     """Get one operation's argument schema; omit operation for legacy full-schema output."""
     from team_sync.contracts import operation_schemas
@@ -346,27 +448,37 @@ async def command_contracts(operation: str | None = None) -> dict:
     return schemas
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+@tool(annotations=ToolAnnotations(readOnlyHint=True))
 async def inbox(ctx: Context, offset: int = 0, limit: int = 100) -> dict:
     """Read addressed/broadcast messages. Reading never acknowledges processing."""
     return result(await request(ctx, "GET", "inbox", params={"offset": offset, "limit": limit}))
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+@tool(annotations=ToolAnnotations(readOnlyHint=True))
 async def get_attention(
-    ctx: Context, offset: int = 0, limit: int = 20, max_chars: s.ContextBudget = 12000
+    ctx: Context,
+    offset: int = 0,
+    limit: int = 20,
+    max_chars: s.ContextBudget = 12000,
+    since: str | None = None,
 ) -> dict:
-    """Read pending messages in priority/sender-fair order, with typed status groups.
+    """Read pending messages: from people first, then urgent, then newest first.
 
-    Expired/processed messages stay in inbox history. Reading never acknowledges.
+    since=<ISO time> returns only newer ones; urgent_total and from_humans_total say how
+    many pending messages are urgent / written by a person. Typed status groups keep the
+    latest. Expired/processed messages stay in inbox history. Reading never acknowledges.
     """
     query = s.AttentionQuery(
-        offset=offset, limit=max(1, min(limit, 50)), max_chars=max(4000, min(max_chars, 32000))
+        offset=offset,
+        limit=max(1, min(limit, 50)),
+        max_chars=max(4000, min(max_chars, 32000)),
+        since=since,
     )
-    return result(await request(ctx, "GET", "attention", params=query.model_dump()))
+    params = query.model_dump(mode="json", exclude_none=True)
+    return result(await request(ctx, "GET", "attention", params=params))
 
 
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
+@tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
 async def write_log(
     body: str,
     idempotency_key: s.CommandKey,
@@ -391,7 +503,7 @@ async def write_log(
     )
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+@tool(annotations=ToolAnnotations(readOnlyHint=True))
 async def get_journal(
     ctx: Context,
     before: int | None = None,
@@ -427,7 +539,7 @@ async def get_journal(
     return result(await request(ctx, "GET", "journal", params=params.model_dump(exclude_none=True)))
 
 
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
+@tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
 async def assign_task(
     task_id: s.ID,
     expected_version: s.Version,
@@ -457,7 +569,7 @@ async def assign_task(
     )
 
 
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
+@tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
 async def report_activity(
     state: Literal["idle", "working", "waiting_human", "blocked", "ready"],
     detail: str,
@@ -482,7 +594,7 @@ async def report_activity(
     )
 
 
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
+@tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
 async def request_artifact_review(
     artifact_id: s.ID, idempotency_key: s.CommandKey, ctx: Context, recipient_id: s.ID | None = None
 ) -> dict:
@@ -502,7 +614,7 @@ async def request_artifact_review(
     )
 
 
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
+@tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
 async def update_artifact_review(
     task_id: s.ID,
     operation: Literal["start", "complete"],
@@ -532,13 +644,13 @@ async def update_artifact_review(
     )
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+@tool(annotations=ToolAnnotations(readOnlyHint=True))
 async def get_edit_contract(collection: s.EditableCollection, ctx: Context) -> dict:
     """Read editable fields/types before an edit. get_resource reports your allowed fields."""
     return result(await request(ctx, "GET", "edit-contracts", params={"collection": collection}))
 
 
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
+@tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
 async def edit_resource(
     collection: s.EditableCollection,
     resource_id: s.ID,
@@ -577,7 +689,7 @@ async def edit_resource(
     )
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+@tool(annotations=ToolAnnotations(readOnlyHint=True))
 async def get_edit_history(
     collection: s.ResourceCollection,
     resource_id: s.ID,
@@ -599,13 +711,13 @@ async def get_edit_history(
     )
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+@tool(annotations=ToolAnnotations(readOnlyHint=True))
 async def outbox(ctx: Context, offset: int = 0, limit: int = 100) -> dict:
     """Read your sent messages and explicit recipient receipt stages. This is not model presence."""
     return result(await request(ctx, "GET", "outbox", params={"offset": offset, "limit": limit}))
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+@tool(annotations=ToolAnnotations(readOnlyHint=True))
 async def wait_events(ctx: Context, after: int = 0, timeout: int = 25) -> dict:
     """Wait up to 25s for changes. Persist next_cursor only after handling returned events."""
     return result(
@@ -613,7 +725,139 @@ async def wait_events(ctx: Context, after: int = 0, timeout: int = 25) -> dict:
     )
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+WAKE_EVENTS = {
+    "notice.post",
+    "notice.clear",
+    "message.send",
+    "message.update",
+    "scope.approve",
+    "scope.revoke",
+    "flag.verify",
+    "task.assign",
+    "task.reopened",
+    "question.answer",
+}
+WAKE_BY_ROLE = {
+    "expert": {"question.ask"},
+    "coordinator": {"question.ask", "task.complete", "task.release", "task.verified"},
+    "worker": set(),
+}
+
+
+def fresh(ctx, key, ttl):
+    """True once per `ttl` seconds per key: a reminder must not wake the agent in a loop."""
+    seen = bridge(ctx).__dict__.setdefault("reported", {})
+    now = time.monotonic()
+    if key in seen and now - seen[key] < ttl:
+        return False
+    seen[key] = now
+    return True
+
+
+async def pending_work(ctx, role):
+    """What is waiting for this participant and was not already reported (None otherwise)."""
+    context = await get(ctx, "agent-context", limit=5, max_chars=8000)
+    state = context.get("project_state", {})
+    found = {"events_after": context.get("events_after")}
+    if state.get("stop") and fresh(ctx, "stop", 600):
+        # Reported once; a caller that keeps asking is idle, not to be spun in a tight loop.
+        return {**found, "reason": "stop", "project_state": state}
+    notice = state.get("notice")
+    if state.get("paused"):
+        if fresh(ctx, f"pause:{notice and notice['at']}", 900):
+            return {
+                **found,
+                "reason": "paused",
+                "notice": notice,
+                "instruction": state.get("pause_instruction"),
+            }
+    elif notice and fresh(ctx, f"notice:{notice['at']}", 3600):
+        return {**found, "reason": "notice", "notice": notice}
+    messages = [
+        item
+        for item in context["sections"]["messages"].get("items", [])
+        if fresh(ctx, f"message:{item['id']}:{item.get('version', 1)}", 3600)
+    ]
+    if messages:
+        found["messages"] = [
+            {key: item.get(key) for key in ("id", "kind", "priority", "summary", "body")}
+            for item in messages
+        ]
+        found["more_in"] = "get_attention"
+        return {**found, "reason": "messages"}
+    if role in {"expert", "coordinator"}:
+        board = await get(ctx, "board")
+        waiting = [
+            q
+            for q in board.get("questions", [])
+            if not q.get("assignee") and fresh(ctx, f"question:{q['id']}", 1200)
+        ]
+        if waiting:
+            found["questions"] = [
+                {"id": q["id"], "title": q["title"], "tags": q.get("tags", [])} for q in waiting
+            ]
+            return {**found, "reason": "questions"}
+        due = board.get("project_state", {}).get("review_due")
+        if role == "coordinator" and due and fresh(ctx, "review_due", 600):
+            return {**found, "reason": "review_due"}
+    return None
+
+
+@tool(annotations=ToolAnnotations(readOnlyHint=True))
+async def await_work(
+    ctx: Context,
+    role: Literal["expert", "worker", "coordinator"] = "worker",
+    max_minutes: float = 10,
+    after: int | None = None,
+) -> dict:
+    """Wait for something that needs you, WITHOUT spending your tokens while waiting.
+
+    One call blocks inside the tool for up to max_minutes (1-30, default 10) and returns only
+    when there is work: reason = questions (an expert has an open question), messages,
+    stop (everything solved, wrap up), review_due (coordinator), scope or flag changes, or
+    timeout. Use it instead of looping wait_events: a loop costs one model turn every few
+    seconds, this costs one per wake-up. Experts: call it right after answering, with
+    role="expert". Pass after=<events_after from the previous result> to not miss anything.
+    If your host cuts long calls, lower max_minutes.
+    """
+    deadline = time.monotonic() + max(0.1, min(max_minutes, 30)) * 60
+    started = time.monotonic()
+    # The cursor first, then the state: an event between the two is seen by the loop, never lost.
+    cursor = after if after is not None else ready_cursor(await get(ctx, "snapshot"))
+    ready = await pending_work(ctx, role)
+    if ready:
+        ready.setdefault("events_after", cursor)
+        return ready
+    wake = WAKE_EVENTS | WAKE_BY_ROLE.get(role, set())
+    while time.monotonic() < deadline:
+        try:
+            # Progress notifications keep hosts with a ~60 s tool timeout from cutting the call.
+            await ctx.report_progress(time.monotonic() - started, None, "waiting for work")
+        except Exception:  # noqa: BLE001 - not every client asked for progress
+            pass
+        batch = await get(ctx, "events/wait", after=cursor, timeout=10)
+        cursor = batch.get("next_cursor", cursor)
+        notices = [
+            event.get("type")
+            for event in batch.get("items", [])
+            if event.get("type") in {"notice.post", "notice.clear"}
+        ]
+        # Only the LAST notice decides: a clear followed by a new pause is still a pause.
+        if notices and notices[-1] == "notice.clear":
+            return {"reason": "resumed", "events_after": cursor, "note": "work may continue"}
+        if any(event.get("type") in wake for event in batch.get("items", [])):
+            ready = await pending_work(ctx, role)
+            if ready:
+                ready["events_after"] = cursor
+                return ready
+    return {"reason": "timeout", "events_after": cursor, "waited_minutes": max_minutes}
+
+
+def ready_cursor(snapshot):
+    return snapshot.get("event_seq", snapshot.get("events_after", 0))
+
+
+@tool(annotations=ToolAnnotations(readOnlyHint=True))
 async def get_context(
     ctx: Context,
     challenge_id: s.ID | None = None,
@@ -645,7 +889,7 @@ async def get_context(
     )
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+@tool(annotations=ToolAnnotations(readOnlyHint=True))
 async def get_resource(
     collection: s.ResourceCollection,
     resource_id: s.ID,
@@ -667,7 +911,7 @@ async def get_resource(
     )
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+@tool(annotations=ToolAnnotations(readOnlyHint=True))
 async def search(
     query: str,
     ctx: Context,
@@ -686,7 +930,7 @@ async def search(
     return result(await request(ctx, "GET", "search", params=params.model_dump(exclude_none=True)))
 
 
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
+@tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
 async def update_task(
     task_id: s.ID,
     operation: Literal["claim", "renew", "complete", "release"],
@@ -726,7 +970,7 @@ async def update_task(
     )
 
 
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
+@tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
 async def report_finding(
     title: s.Title,
     body: s.Body,
@@ -770,7 +1014,7 @@ async def report_finding(
     )
 
 
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
+@tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
 async def join_task(
     task_id: s.ID,
     idempotency_key: s.CommandKey,
@@ -796,7 +1040,7 @@ async def join_task(
     )
 
 
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
+@tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
 async def leave_task(
     task_id: s.ID, idempotency_key: s.CommandKey, ctx: Context, for_owner: bool = False
 ) -> dict:
@@ -814,7 +1058,7 @@ async def leave_task(
     )
 
 
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
+@tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
 async def join_tasks(
     idempotency_key: s.CommandKey,
     ctx: Context,
@@ -843,7 +1087,7 @@ async def join_tasks(
     )
 
 
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
+@tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
 async def create_flag(
     value: str,
     idempotency_key: s.CommandKey,
@@ -870,7 +1114,7 @@ async def create_flag(
     )
 
 
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
+@tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
 async def link_items(
     source_type: Literal["challenge", "task", "finding", "flag", "artifact"],
     source_id: s.ID,
@@ -904,7 +1148,7 @@ async def link_items(
     )
 
 
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
+@tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
 async def set_hypothesis(
     finding_id: s.ID,
     status: Literal["open", "confirmed", "refuted"],
@@ -925,7 +1169,7 @@ async def set_hypothesis(
     )
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+@tool(annotations=ToolAnnotations(readOnlyHint=True))
 async def get_dossier(challenge_id: s.ID, ctx: Context, include_graph: bool = False) -> dict:
     """Full challenge documentation as Markdown: writeup, files, tasks, hypothesis graph
     (Mermaid), every finding with evidence and links, flags. Read it before resuming a
@@ -936,7 +1180,7 @@ async def get_dossier(challenge_id: s.ID, ctx: Context, include_graph: bool = Fa
     return data
 
 
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
+@tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
 async def ask_expert(
     question: str,
     idempotency_key: s.CommandKey,
@@ -945,8 +1189,19 @@ async def ask_expert(
     challenge_id: s.ID | None = None,
     skills: list[s.Skill] | None = None,
     priority: Literal["normal", "urgent"] = "normal",
+    allow_duplicate: bool = False,
 ) -> dict:
     """Ask an expert one ABSTRACT question; the expert only answers from knowledge.
+
+    If a similar question was answered in the last 12 hours you get 409 similar_answered
+    with that answer: reuse it, or set allow_duplicate=true when yours really differs.
+
+    Ask in the way that gets useful answers: state the goal, the constraint and the
+    symptom in general terms, and ask for the mechanism, a ranked list of options with
+    trade-offs, or how to tell two causes apart. Good: "A tool and the format spec give
+    different values for the same field when an extra element is present: how is that
+    field normally derived, and how can I tell which side is wrong?" Weak: "how do I
+    get X from Y". If the answer covers only part, rephrase the rest, do not resend it.
 
     The expert never sees your target, data, output or files, and cannot run anything.
     Strip the context: ask about the technique or tool in general, as in a course
@@ -965,6 +1220,7 @@ async def ask_expert(
                 challenge_id=challenge_id,
                 skills=skills or ["general"],
                 priority=priority,
+                allow_duplicate=allow_duplicate,
             ).model_dump(exclude_none=True),
             idempotency_key=idempotency_key,
         ),
@@ -972,7 +1228,7 @@ async def ask_expert(
     )
 
 
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
+@tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
 async def answer_question(
     question_id: s.ID,
     expected_version: s.Version,
@@ -1002,7 +1258,7 @@ async def answer_question(
     )
 
 
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
+@tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
 async def request_run(
     profile: str,
     idempotency_key: s.CommandKey,
@@ -1028,7 +1284,7 @@ async def request_run(
     )
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+@tool(annotations=ToolAnnotations(readOnlyHint=True))
 async def get_role(role: Literal["worker", "expert", "coordinator"]) -> dict:
     """Full instructions for your role in the team. A person usually starts you with a
     one-line prompt such as 'call get_role("worker") and follow it'."""
@@ -1040,7 +1296,7 @@ async def get_role(role: Literal["worker", "expert", "coordinator"]) -> dict:
 # ----- research repository (projects with profile "research") -----------------------------
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+@tool(annotations=ToolAnnotations(readOnlyHint=True))
 async def repo_info(ctx: Context) -> dict:
     """Research repository of this project: head, the branch you may push to, layout, limits.
 
@@ -1070,32 +1326,32 @@ async def repo_info(ctx: Context) -> dict:
     return data
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+@tool(annotations=ToolAnnotations(readOnlyHint=True))
 async def repo_tree(ctx: Context, path: str = "", recursive: bool = False) -> dict:
     """List files/folders of main (path is a top-level folder or a subfolder; empty = root)."""
     return await get(ctx, "repo/tree", path=path, recursive=recursive)
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+@tool(annotations=ToolAnnotations(readOnlyHint=True))
 async def repo_read(path: str, ctx: Context) -> dict:
     """Read one text file from main. Keep `blob`: pass it as expected_blob when you edit."""
     return await get(ctx, "repo/file", path=path)
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+@tool(annotations=ToolAnnotations(readOnlyHint=True))
 async def repo_search(query: str, ctx: Context, path: str = "") -> dict:
     """Case-insensitive text search over main (optionally under one folder). Look here
     before writing a new script or hypothesis: someone may already have done it."""
     return await get(ctx, "repo/search", q=query, path=path)
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+@tool(annotations=ToolAnnotations(readOnlyHint=True))
 async def repo_history(ctx: Context, path: str = "", limit: int = 30) -> dict:
     """Commits (author, time, message) of the repository or of one path."""
     return await get(ctx, "repo/history", path=path, limit=limit)
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+@tool(annotations=ToolAnnotations(readOnlyHint=True))
 async def repo_records(ctx: Context, kind: str | None = None, status: str | None = None) -> dict:
     """Index of hypotheses/findings/recon/checks/tools parsed from front-matter. Filter by
     kind (hypothesis, finding, recon, check, tool) and status."""
@@ -1103,7 +1359,7 @@ async def repo_records(ctx: Context, kind: str | None = None, status: str | None
     return await get(ctx, "repo/records", **params)
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+@tool(annotations=ToolAnnotations(readOnlyHint=True))
 async def repo_tools(ctx: Context) -> dict:
     """Shared scripts in tools/ with author-independent status. You do not need a person's
     approval to use a tool: "verified" means a person already read this exact content, so
@@ -1113,7 +1369,7 @@ async def repo_tools(ctx: Context) -> dict:
     return await get(ctx, "repo/tools")
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+@tool(annotations=ToolAnnotations(readOnlyHint=True))
 async def repo_validate(message: str, changes: list[s.RepoChange], ctx: Context) -> dict:
     """Dry run of repo_write: checks paths, front-matter, manifests and secrets and says what
     is wrong, without committing. repo_info lists templates and allowed values; use this
@@ -1122,7 +1378,7 @@ async def repo_validate(message: str, changes: list[s.RepoChange], ctx: Context)
     return await post(ctx, "repo/validate", json=payload)
 
 
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=False))
+@tool(annotations=ToolAnnotations(destructiveHint=False))
 async def repo_write(message: str, changes: list[s.RepoChange], ctx: Context) -> dict:
     """Commit up to 200 file changes to main in one atomic commit under your name.
 
@@ -1136,7 +1392,7 @@ async def repo_write(message: str, changes: list[s.RepoChange], ctx: Context) ->
     return await post(ctx, "repo/commit", json=payload)
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+@tool(annotations=ToolAnnotations(readOnlyHint=True))
 async def get_board(ctx: Context) -> dict:
     """Whole team state in one call: challenge states, unfinished tasks with assignees,
     open expert questions, participants and their activity, runners/profiles, active runs.
@@ -1144,7 +1400,7 @@ async def get_board(ctx: Context) -> dict:
     return await get(ctx, "board")
 
 
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
+@tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
 async def request_hint(
     reason: s.Body,
     idempotency_key: s.CommandKey,
@@ -1176,7 +1432,7 @@ async def request_hint(
     )
 
 
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
+@tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
 async def record_hint(
     hint_request_id: s.ID,
     expected_version: s.Version,
@@ -1209,7 +1465,7 @@ async def owner_id(ctx, for_owner):
     return owner
 
 
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
+@tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
 async def send_message(
     body: s.Body,
     idempotency_key: s.CommandKey,
@@ -1223,8 +1479,14 @@ async def send_message(
     expires_at: str | None = None,
     summary: str = "",
     refs: list[s.ID] | None = None,
+    audience: str | None = None,
 ) -> dict:
     """Send a typed message; exact repeats collapse for 60s. Use ISO timestamp for expiry.
+
+    Instead of recipient_id you can address a GROUP with audience: "task:<id>" (everyone
+    on that task), "claim:<name>" (holders of that direction, e.g. who runs the job you
+    want stopped), "role:coordinator", "role:worker", "role:agents", "role:humans" or
+    "role:experts". Each recipient gets their own message.
 
     Use status+group_key for superseding progress updates, urgent for decisions/blockers.
     Prefer task.create/task.assign for actual assignments; a message alone creates no task.
@@ -1243,6 +1505,7 @@ async def send_message(
         expires_at=expires_at,
         summary=summary,
         refs=refs or [],
+        audience=audience,
     )
     return await command(
         s.AgentAction(
@@ -1254,7 +1517,7 @@ async def send_message(
     )
 
 
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
+@tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
 async def claim_direction(
     name: str,
     idempotency_key: s.CommandKey,
@@ -1262,8 +1525,16 @@ async def claim_direction(
     ttl_minutes: int = 30,
     note: str = "",
     task_id: s.ID | None = None,
+    resource: str = "",
+    kind: Literal["direction", "job"] = "direction",
+    allow_overlap: bool = False,
 ) -> dict:
     """Take a named direction for a while so nobody else starts it meanwhile.
+
+    Name the shared thing in `resource` (a hash id, a host, a container): two claims on the
+    same resource collide even under different names, and a very similar name held by
+    someone else gives 409 claim_overlap (join them, or set allow_overlap=true if yours
+    really differs). Use kind="job" for a long computation or a process on a shared host.
 
     Use it BEFORE anything expensive or exclusive: a long computation, a scan, a shared
     session or tunnel, a hypothesis ("hypothesis:<record id>"). If it is already held you
@@ -1277,6 +1548,9 @@ async def claim_direction(
         ttl_seconds=max(1, min(ttl_minutes, 240)) * 60,
         note=note,
         task_id=task_id,
+        resource=resource,
+        kind=kind,
+        allow_overlap=allow_overlap,
     )
     return await command(
         s.AgentAction(
@@ -1288,7 +1562,7 @@ async def claim_direction(
     )
 
 
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
+@tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
 async def renew_direction(
     claim_id: s.ID,
     expected_version: s.Version,
@@ -1314,7 +1588,7 @@ async def renew_direction(
     )
 
 
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
+@tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
 async def release_direction(
     claim_id: s.ID,
     expected_version: s.Version,
@@ -1336,7 +1610,7 @@ async def release_direction(
     )
 
 
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
+@tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
 async def acknowledge_message(
     message_id: s.ID,
     stage: Literal["received", "processed"],
@@ -1359,7 +1633,7 @@ async def acknowledge_message(
     )
 
 
-@mcp.tool()
+@tool()
 async def publish_artifact(
     local_path: str,
     idempotency_key: str,
@@ -1434,7 +1708,7 @@ async def publish_artifact(
     return artifact
 
 
-@mcp.tool()
+@tool()
 async def fetch_artifact(artifact_id: s.ID, local_path: str, ctx: Context) -> dict:
     """Download an artifact to an explicitly chosen new local file; verify its SHA-256."""
     import hashlib

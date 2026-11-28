@@ -46,6 +46,11 @@ class Project(Base):
     scope_note: Mapped[str] = mapped_column(Text, default="", server_default="")
     # Rules and briefing as they were when the person confirmed: a change needs a new yes.
     scope_rules_digest: Mapped[str] = mapped_column(String(64), default="", server_default="")
+    # A message from a person that every agent sees until it is cleared; paused = stop acting.
+    notice_text: Mapped[str] = mapped_column(Text, default="", server_default="")
+    notice_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    notice_by_id: Mapped[str | None] = mapped_column(String(36))
+    paused: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
 
 
 class Scoped:
@@ -655,6 +660,10 @@ class Claim(Scoped, Base):
     name_key: Mapped[str] = mapped_column(String(120))
     holder_id: Mapped[str] = mapped_column(String(36))
     note: Mapped[str] = mapped_column(String(300), default="", server_default="")
+    # The shared thing being worked on (a hash, a host, a container); two claims on the same
+    # resource collide even when their names differ. kind: direction | job (long computation).
+    resource: Mapped[str] = mapped_column(String(120), default="", server_default="")
+    kind: Mapped[str] = mapped_column(String(12), default="direction", server_default="direction")
     task_id: Mapped[str | None] = mapped_column(String(36))
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     released_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

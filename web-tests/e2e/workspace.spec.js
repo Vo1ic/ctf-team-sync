@@ -1825,7 +1825,7 @@ test("research page shows the repository read-only and lets a person verify a to
   ).toBeVisible();
   await expect(page.locator("body")).toContainText("Scope не підтверджено");
   await expect(page.locator("body")).toContainText("Зайнятих напрямків немає");
-  await page.getByRole("button", { name: "Підтвердити scope" }).click();
+  await page.getByRole("button", { name: "Підтвердити scope" }).first().click();
   await page
     .locator("#modal")
     .getByLabel(/Що саме дозволено/)
@@ -1902,4 +1902,44 @@ test("ordinary CTF projects have no research page", async ({
   await expect(page.getByRole("button", { name: /Дослідження/ })).toHaveCount(
     0,
   );
+});
+
+test("a person pauses everyone from any page and the banner shows scope and pause", async ({
+  page,
+  request,
+}) => {
+  const ctf = await project(request, { profile: "research", capabilities: {} });
+  await join(page, ctf);
+  // The scope banner is on the overview page, not only on the research page.
+  await expect(page.locator(".project-banner.warn")).toContainText(
+    "Scope не підтверджено",
+  );
+  await page.getByRole("button", { name: "Повідомити всіх" }).click();
+  await page
+    .locator("#modal")
+    .getByLabel(/Текст/)
+    .fill("Зупиніться й зробіть звіт");
+  await page
+    .locator("#modal")
+    .getByLabel(/Призупинити/)
+    .check();
+  await page
+    .locator("#modal")
+    .getByRole("button", { name: "Надіслати" })
+    .click();
+  await expect(page.locator(".project-banner.danger")).toContainText(
+    "Зупиніться й зробіть звіт",
+  );
+  await page.getByRole("button", { name: "Зняти паузу" }).click();
+  await expect(page.locator(".project-banner.danger")).toHaveCount(0);
+  await page.getByRole("button", { name: "Підтвердити scope" }).first().click();
+  await page
+    .locator("#modal")
+    .getByLabel(/Що саме дозволено/)
+    .fill("Лабораторний хост");
+  await page
+    .locator("#modal")
+    .getByRole("button", { name: "Підтвердити", exact: true })
+    .click();
+  await expect(page.locator(".project-banner.warn")).toHaveCount(0);
 });

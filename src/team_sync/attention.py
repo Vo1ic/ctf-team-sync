@@ -47,7 +47,7 @@ def create_message(core, db, project, actor, data):
         if depth >= 8:
             fail(409, "reply_limit", "Summarize this thread before starting a new exchange")
     message_budget(db, project, actor, data.priority)
-    values = data.model_dump(mode="json", exclude={"deduplicate"})
+    values = data.model_dump(mode="json", exclude={"deduplicate", "audience"})
     for field in ("summary", "refs"):  # new fields: absent when empty, as before
         if not values.get(field):
             values.pop(field, None)
@@ -74,7 +74,7 @@ def create_message(core, db, project, actor, data):
         m.Message,
         sender_id=actor.id,
         fingerprint=fingerprint,
-        **data.model_dump(exclude={"deduplicate"}),
+        **data.model_dump(exclude={"deduplicate", "audience"}),
     )
 
 
@@ -133,7 +133,8 @@ def attention(db, project, actor, query):
         func.row_number()
         .over(
             partition_by=(
-                m.Message.sender_id,
+                # The pause/resume notices supersede each other whoever sent them.
+                case((m.Message.group_key == "project:notice", "*"), else_=m.Message.sender_id),
                 m.Message.recipient_id,
                 m.Message.kind,
                 m.Message.task_id,
@@ -158,6 +159,7 @@ def attention(db, project, actor, query):
             ranked.c.latest == 1,
             or_(ranked.c.expires_at.is_(None), ranked.c.expires_at > timestamp),
             or_(m.Receipt.stage.is_(None), m.Receipt.stage != "processed"),
+            *([ranked.c.created_at > query.since] if query.since else []),
         )
         .add_columns(
             func.row_number()
@@ -170,31 +172,36 @@ def attention(db, project, actor, query):
         .subquery()
     )
     total = db.scalar(select(func.count()).select_from(eligible))
-    queues = []
-    for priority in ("urgent", "normal"):
-        queues.append(
-            list(
-                db.scalars(
-                    select(m.Message)
-                    .join(eligible, eligible.c.id == m.Message.id)
-                    .where(eligible.c.priority == priority)
-                    .order_by(eligible.c.sender_turn, eligible.c.created_at, eligible.c.id)
-                    .limit(query.offset + query.limit)
-                )
+    sender = and_(m.Actor.project_id == m.Message.project_id, m.Actor.id == m.Message.sender_id)
+    # A person's words first, then urgent before normal, and the newest first: a backlog of
+    # old messages must never bury what was written a minute ago.
+    ordered = list(
+        db.scalars(
+            select(m.Message)
+            .join(eligible, eligible.c.id == m.Message.id)
+            .join(m.Actor, sender)
+            .order_by(
+                case((m.Actor.kind == "human", 0), else_=1),
+                case((eligible.c.priority == "urgent", 0), else_=1),
+                eligible.c.created_at.desc(),
+                eligible.c.id,
             )
+            .offset(query.offset)
+            .limit(query.limit)
         )
-    ordered, urgent, normal = [], *queues
-    ui = ni = 0
-    while len(ordered) < query.offset + query.limit and (ui < len(urgent) or ni < len(normal)):
-        for _ in range(3):
-            if ui < len(urgent):
-                ordered.append(urgent[ui])
-                ui += 1
-        if ni < len(normal):
-            ordered.append(normal[ni])
-            ni += 1
+    )
+    urgent_total = db.scalar(
+        select(func.count()).select_from(eligible).where(eligible.c.priority == "urgent")
+    )
+    human_total = db.scalar(
+        select(func.count())
+        .select_from(eligible)
+        .join(m.Message, m.Message.id == eligible.c.id)
+        .join(m.Actor, sender)
+        .where(m.Actor.kind == "human")
+    )
     result = []
-    for message in ordered[query.offset : query.offset + query.limit]:
+    for message in ordered:
         receipt = db.get(m.Receipt, (project.id, message.id, actor.id))
         item = {**record(message), "ack_stage": receipt_stage(receipt, message)}
         item["body"] = message.body[:2000]
@@ -204,12 +211,15 @@ def attention(db, project, actor, query):
     response = {
         "items": result,
         "total": total,
+        "urgent_total": urgent_total,
+        "from_humans_total": human_total,
         "has_more": query.offset + query.limit < total,
         "events_after": project.event_seq,
         "server_time": timestamp.isoformat(),
         "policy": "Exact duplicates collapse for 60s; typed status groups keep latest; "
-        "expired/processed messages stay in history. Three urgent slots per normal slot; "
-        "senders alternate within each priority. Reading does not acknowledge.",
+        "expired/processed messages stay in history. Order: messages from people first, "
+        "then urgent, then newest first; use since=<time> for only newer ones. "
+        "Reading does not acknowledge.",
     }
     while (
         response["items"]

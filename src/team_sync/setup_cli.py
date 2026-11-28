@@ -245,6 +245,10 @@ def mcp_server(access_file):
     return [Path(sys.executable).as_posix(), "-m", "team_sync.mcp"], env
 
 
+# await_work holds one call for minutes; Codex cuts MCP calls at 60 s unless told otherwise.
+CODEX_TOOL_TIMEOUT = 1900
+
+
 def render_mcp_config(host, access_file, name="team-sync"):
     argv, env = mcp_server(access_file)
     if host == "opencode":
@@ -260,6 +264,7 @@ def render_mcp_config(host, access_file, name="team-sync"):
     return (
         f"[mcp_servers.{name.replace('-', '_')}]\n"
         f"command = {json.dumps(argv[0])}\nargs = [{args}]\nenv = {{ {envs} }}\n"
+        f"tool_timeout_sec = {CODEX_TOOL_TIMEOUT}\n"
     )
 
 
@@ -450,7 +455,18 @@ def install_mcp(host, access_file, folder, name="team-sync"):
     if host == "codex":
         header = f"[mcp_servers.{name.replace('-', '_')}]"
         if header in existing:
-            return target, "already configured (left as it is; check its path)"
+            start = existing.index(header) + len(header)
+            end = existing.find("\n[", start)
+            section = existing[start : end if end != -1 else len(existing)]
+            if "tool_timeout_sec" in section:
+                return target, "already configured (left as it is; check its path)"
+            patched = (
+                existing[:start] + f"\ntool_timeout_sec = {CODEX_TOOL_TIMEOUT}" + existing[start:]
+            )
+            target.with_name(target.name + ".bak").write_text(existing, encoding="utf-8")
+            target.write_text(patched, encoding="utf-8")
+            os.chmod(target, 0o600)
+            return target, "updated (long tool timeout for await_work added; check its path)"
         text = (existing.rstrip() + "\n\n" if existing.strip() else "") + rendered
         note = "appended"
     else:
@@ -536,6 +552,13 @@ def connect(args):
     folder = Path(args.dir).expanduser().resolve()
     written = [(host, *install_mcp(host, path, args.dir, args.name)) for host in hosts]
     marker = identity.write_marker(folder, resolved.project_id, resolved.project_name, resolved.url)
+    if "opencode" in hosts:
+        from team_sync import opencode_plugin
+
+        plugin = folder / opencode_plugin.PLUGIN_PATH
+        plugin.parent.mkdir(parents=True, exist_ok=True)
+        plugin.write_text(opencode_plugin.PLUGIN, encoding="utf-8")
+        print(f"opencode plugin (session name = project · callsign): {plugin}")
     for host, target, note in written:
         print(f"MCP team-sync for {host} {note}: {target}")
     print(f"Project: {resolved.project_name}; access file: {path}")

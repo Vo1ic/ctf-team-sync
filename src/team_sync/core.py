@@ -339,6 +339,8 @@ class Core(
             "claim.release": (s.ClaimRelease, self.release_claim, WRITE_ROLES),
             "scope.approve": (s.ScopeDecision, self.approve_scope, LEAD_ROLES),
             "scope.revoke": (s.ScopeDecision, self.revoke_scope, LEAD_ROLES),
+            "notice.post": (s.NoticePost, self.post_notice, LEAD_ROLES),
+            "notice.clear": (s.NoticeClear, self.clear_notice, LEAD_ROLES),
         }
         schema, handler, roles = handlers[operation]
         data = schema.model_validate(arguments)
@@ -355,6 +357,13 @@ class Core(
                 "allow_duplicate": False,
             },
             "flag.create": {"task_id": None},
+            "question.ask": {"allow_duplicate": False},
+            "claim.acquire": {
+                "resource": "",
+                "kind": "direction",
+                "allow_overlap": False,
+                "ttl_seconds": 1800,
+            },
             "task.complete": {"without_flag": False},
             "flag.verify": {"method": "manual", "evidence": ""},
             "challenge.create": {"points": None, "source_url": None, "allow_duplicate": False},
@@ -371,6 +380,7 @@ class Core(
                 "deduplicate": True,
                 "summary": "",
                 "refs": [],
+                "audience": None,
             },
         }.get(operation, {})
         for field, default in defaults.items():
@@ -388,6 +398,17 @@ class Core(
             if isinstance(result, dict):
                 # Bulk operations return a summary instead of one row.
                 response = {k: v for k, v in result.items() if not k.startswith("_")}
+                if result.get("_skip_event"):  # the handler already emitted its own events
+                    db.add(
+                        m.Command(
+                            project_id=project_id,
+                            actor_id=actor.id,
+                            key=key,
+                            fingerprint=fingerprint,
+                            response=response,
+                        )
+                    )
+                    return response
                 ids = response.get("joined") or response.get("already_joined") or []
                 payload = {
                     "resource_id": ids[0] if ids else resource_id,
@@ -737,6 +758,43 @@ class Core(
             self.get(db, m.Actor, project.id, data.recipient_id)
         from team_sync.attention import create_message
 
+        if data.audience is not None:
+            if data.recipient_id:
+                fail(422, "recipient_conflict", "Use recipient_id or audience, not both")
+            from team_sync.audience import resolve
+
+            now = db.scalar(select(func.clock_timestamp()))
+            ids, label = resolve(self, db, project, actor, data.audience, now)
+            sent, first = [], None
+            for recipient in ids:
+                message = create_message(
+                    self,
+                    db,
+                    project,
+                    actor,
+                    data.model_copy(update={"recipient_id": recipient, "audience": None}),
+                )
+                first = first or message
+                sent.append(message.id)
+                self.emit(
+                    db,
+                    project,
+                    actor,
+                    "message.send",
+                    {
+                        "resource_id": message.id,
+                        "resource_type": "messages",
+                        "kind": data.kind,
+                        "priority": data.priority,
+                    },
+                )
+            return {
+                "sent": len(sent),
+                "audience": label,
+                "message_ids": sent,
+                "_skip_event": True,
+                "resource_type": "messages",
+            }
         return create_message(self, db, project, actor, data)
 
     def ack_message(self, db, project, actor, data, resource_id):

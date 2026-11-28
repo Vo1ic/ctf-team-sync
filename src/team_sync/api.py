@@ -523,6 +523,11 @@ def create_app(settings: Settings | None = None):
         )
 
     # ----- research repository ----------------------------------------------------------
+    @app.get("/api/v1/projects/{project_id}/signals")
+    def signals(project_id: s.ID, token: Token):
+        """Cheap status for frequent checks: unread/urgent, human notice, pause, stop."""
+        return core.signals(project_id, token)
+
     @app.get("/api/v1/projects/{project_id}/claims")
     def claims(project_id: s.ID, token: Token):
         """Directions currently held by participants (name, holder, expiry)."""

@@ -184,7 +184,7 @@ class WorkflowOperations:
                 project,
                 m.Message,
                 sender_id=actor.id,
-                **data.model_dump(exclude={"deduplicate"}),
+                **data.model_dump(exclude={"deduplicate", "audience"}),
             )
         else:
             from team_sync.attention import create_message

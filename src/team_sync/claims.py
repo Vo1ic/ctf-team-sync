@@ -18,6 +18,16 @@ def name_key(name):
     return re.sub(r"[^0-9a-zа-яіїєґ]+", " ", name.casefold()).strip()[:120]
 
 
+def words(name):
+    """Meaningful words of a direction name, without the `hypothesis:`-style prefix."""
+    stop = {"the", "and", "for", "job", "hypothesis", "direction", "run", "with"}
+    return {w for w in name_key(name).split() if len(w) >= 3 and w not in stop}
+
+
+def overlap(a, b):
+    return len(a & b) / max(1, len(a | b))
+
+
 def active_claims(db, project_id, now, me_id=None, limit=300):
     rows = db.execute(
         select(m.Claim, m.Actor.name)
@@ -39,6 +49,8 @@ def active_claims(db, project_id, now, me_id=None, limit=300):
             "holder": holder,
             "holder_id": claim.holder_id,
             "mine": claim.holder_id == me_id,
+            "kind": claim.kind,
+            "resource": claim.resource,
             "note": claim.note,
             "task_id": claim.task_id,
             "version": claim.version,
@@ -49,6 +61,46 @@ def active_claims(db, project_id, now, me_id=None, limit=300):
 
 
 class ClaimOperations:
+    def signals(self, project_id, token):
+        """A tiny status an agent can check cheaply and often: what needs it right now."""
+        from team_sync.attention import attention
+        from team_sync.schemas import AttentionQuery
+        from team_sync.state import project_state
+
+        with self.context(project_id, token) as (db, project, actor):
+            now = db.scalar(select(func.clock_timestamp()))
+            inbox = attention(db, project, actor, AttentionQuery(limit=1))
+            state = project_state(db, project)
+            expiring = [
+                {"id": c["id"], "name": c["name"], "version": c["version"]}
+                for c in active_claims(db, project.id, now, actor.id, limit=5000)
+                if c["mine"] and c["expires_in_seconds"] < 180
+            ]
+            newest = inbox["items"][0] if inbox["items"] else None
+            found = {
+                "unread": inbox["total"],
+                "urgent": inbox["urgent_total"],
+                "from_humans": inbox["from_humans_total"],
+                "newest": (
+                    {
+                        "id": newest["id"],
+                        "at": newest["created_at"],
+                        "summary": newest.get("summary") or newest["body"][:100],
+                    }
+                    if newest
+                    else None
+                ),
+                "stop": state["stop"],
+                "paused": bool(state.get("paused")),
+                "notice": state.get("notice"),
+                "scope_approved": state.get("scope_approved"),
+                "my_claims_expiring": expiring,
+                "server_time": now.isoformat(),
+            }
+            if actor.role in {"owner", "coordinator"}:
+                found["review_due"] = state["review_due"]
+            return found
+
     def list_claims(self, project_id, token):
         with self.context(project_id, token) as (db, project, actor):
             now = db.scalar(select(func.clock_timestamp()))
@@ -72,9 +124,14 @@ class ClaimOperations:
                 m.Claim.expires_at > now,
             )
         )
+        resource_key = name_key(data.resource) if data.resource else ""
+        if not data.allow_overlap:
+            self.refuse_overlap(db, project, actor, data, key, resource_key, now)
         if live and live.holder_id == actor.id:  # asking again just extends your own claim
             live.expires_at, live.version = expires, live.version + 1
             live.note = data.note or live.note
+            if resource_key:
+                live.resource, live.kind = resource_key, data.kind
             return live
         if live:
             holder = self.get(db, m.Actor, project.id, live.holder_id)
@@ -112,12 +169,47 @@ class ClaimOperations:
             name_key=key,
             holder_id=actor.id,
             note=data.note,
+            resource=resource_key,
+            kind=data.kind,
             task_id=data.task_id,
             expires_at=expires,
         )
         # Show it in `team` without the agent having to report activity separately.
         self._activity(db, project, actor, actor, "working", f"Напрямок: {claim.name}", None)
         return claim
+
+    def refuse_overlap(self, db, project, actor, data, key, resource_key, now):
+        """Another participant already works on the same resource or a very similar direction
+        under a different name: that is how the same computation got started three times."""
+        mine = words(data.name)
+        for other in db.scalars(
+            select(m.Claim).where(
+                m.Claim.project_id == project.id,
+                m.Claim.released_at.is_(None),
+                m.Claim.expires_at > now,
+                m.Claim.holder_id != actor.id,
+                m.Claim.name_key != key,
+            )
+        ):
+            same_resource = bool(resource_key) and other.resource == resource_key
+            similar = len(mine) >= 2 and overlap(mine, words(other.name)) >= 0.5
+            if not (same_resource or similar):
+                continue
+            holder = self.get(db, m.Actor, project.id, other.holder_id)
+            fail(
+                409,
+                "claim_overlap",
+                f"«{other.name}» held by {holder.name} "
+                f"{'works on the same resource' if same_resource else 'is very similar'}. "
+                "Join them, take a different angle, or set allow_overlap=true if yours "
+                "really differs.",
+                holder=holder.name,
+                holder_id=holder.id,
+                claim_id=other.id,
+                claim=other.name,
+                note=other.note,
+                expires_at=other.expires_at.isoformat(),
+            )
 
     def _own_claim(self, db, project, actor, resource_id, version):
         claim = self.get(db, m.Claim, project.id, resource_id)
@@ -149,6 +241,18 @@ class ClaimOperations:
             if data.note:
                 claim.note = data.note
             claim.version += 1
+            if claim.holder_id != actor.id:  # someone else stopped it: its owner must hear that
+                self._notice(
+                    db,
+                    project,
+                    actor,
+                    claim.holder_id,
+                    f"{actor.name} released your direction «{claim.name}»"
+                    + (f": {data.note}" if data.note else "."),
+                    None,
+                    "status",
+                    "urgent",
+                )
         return claim
 
     # ----- scope --------------------------------------------------------------------------
@@ -170,4 +274,80 @@ class ClaimOperations:
         project.scope_approved_by_id, project.scope_approved_at = None, None
         project.scope_note, project.scope_rules_digest = data.note, ""
         project.version += 1
+        return project
+
+    # ----- notice and pause ---------------------------------------------------------------
+    def post_notice(self, db, project, actor, data, resource_id):
+        """A person speaks to everyone: pinned in project_state until cleared, and sent as an
+        urgent broadcast so it also reaches inboxes. pause=true asks agents to stop and hand
+        over."""
+        if actor.kind != "human":
+            fail(403, "human_required", "Only a person can post a project notice or pause work")
+        from team_sync.attention import create_message
+        from team_sync.schemas import MessageCreate
+
+        project.notice_text = data.text
+        project.notice_at = db.scalar(select(func.clock_timestamp()))
+        project.notice_by_id = actor.id
+        project.paused = data.pause
+        project.version += 1
+        prefix = "ПАУЗА: " if data.pause else "Повідомлення: "
+        message = create_message(
+            self,
+            db,
+            project,
+            actor,
+            MessageCreate(
+                body=prefix + data.text,
+                summary=(prefix + data.text)[:200],
+                kind="status",
+                priority="urgent",
+                group_key="project:notice",
+                deduplicate=False,
+            ),
+        )
+        self.emit_message(db, project, actor, message)
+        return project
+
+    def emit_message(self, db, project, actor, message):
+        """Notice messages also reach adapters that follow message.send events."""
+        self.emit(
+            db,
+            project,
+            actor,
+            "message.send",
+            {
+                "resource_id": message.id,
+                "resource_type": "messages",
+                "kind": message.kind,
+                "priority": message.priority,
+            },
+        )
+
+    def clear_notice(self, db, project, actor, data, resource_id):
+        if actor.kind != "human":
+            fail(403, "human_required", "Only a person can clear the notice or resume work")
+        from team_sync.attention import create_message
+        from team_sync.schemas import MessageCreate
+
+        was_paused = project.paused
+        project.notice_text, project.notice_at, project.notice_by_id = "", None, None
+        project.paused = False
+        project.version += 1
+        message = create_message(
+            self,
+            db,
+            project,
+            actor,
+            MessageCreate(
+                body=("Пауза знята: продовжуйте. " if was_paused else "Повідомлення знято. ")
+                + data.note,
+                summary="Пауза знята: продовжуйте" if was_paused else "Повідомлення знято",
+                kind="status",
+                priority="urgent",
+                group_key="project:notice",
+                deduplicate=False,
+            ),
+        )
+        self.emit_message(db, project, actor, message)
         return project
