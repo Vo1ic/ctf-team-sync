@@ -51,6 +51,10 @@ class Project(Base):
     notice_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     notice_by_id: Mapped[str | None] = mapped_column(String(36))
     paused: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
+    # The rules between askers and experts (EXPERT.md); empty = the built-in default.
+    expert_contract: Mapped[str] = mapped_column(Text, default="", server_default="")
+    expert_contract_version: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
+    expert_contract_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class Scoped:
@@ -88,6 +92,21 @@ class Actor(Scoped, Base):
     capabilities: Mapped[list] = mapped_column(JSON, default=list)
     version: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
     notes: Mapped[str] = mapped_column(Text, default="", server_default="")
+    # Liveness: the last API request of this actor (every MCP call makes one). An agent may
+    # announce a quiet window for a long command; silence_stage 1 = flagged, 2 = released.
+    last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    quiet_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    quiet_reason: Mapped[str] = mapped_column(String(300), default="", server_default="")
+    silence_stage: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    # Read cursors behind new_for_you (inbox) and team_changes (events by others).
+    seen_attention_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    seen_event_seq: Mapped[int] = mapped_column(BigInteger, default=0, server_default="0")
+    # A person's device (one account per device): cpu, memory, gpu, disk, bandwidth.
+    device: Mapped[dict | None] = mapped_column(JSON)
+    # An expert stops after two unsatisfactory answers in a row until a person resumes it.
+    expert_strikes: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    expert_stopped_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    expert_stop_reason: Mapped[str] = mapped_column(Text, default="", server_default="")
 
 
 class Challenge(Scoped, Base):
@@ -144,6 +163,15 @@ class Task(Scoped, Base):
     # Questions to expert agents: the skills they need and the work they came from.
     tags: Mapped[list] = mapped_column(JSON, default=list, server_default="[]")
     parent_id: Mapped[str | None] = mapped_column(String(36))
+    # Questions: answers given so far, the latest answer's model and contract version, the
+    # asker's latest verdict, and "human" while a person has to decide what changes.
+    attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    # attempts when a person last gave the question back: the retry budget counts from here.
+    retry_base: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    answer_model: Mapped[str] = mapped_column(String(120), default="", server_default="")
+    answer_contract_version: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    rating: Mapped[str] = mapped_column(String(16), default="", server_default="")
+    escalation: Mapped[str] = mapped_column(String(16), default="", server_default="")
 
 
 class Log(Scoped, Base):
@@ -668,3 +696,58 @@ class Claim(Scoped, Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     released_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     version: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
+    # The team was told once that this claim lapsed without being released.
+    expiry_noted: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
+
+
+class Problem(Scoped, Base):
+    """A problem of the platform itself (MCP, server, web, instructions), reported by an
+    agent or recorded automatically. Repeats of the same problem only raise `count`."""
+
+    __tablename__ = "problems"
+    __table_args__ = scoped_constraints(
+        "problems",
+        UniqueConstraint("project_id", "fingerprint", name="problem_fingerprint"),
+        CheckConstraint(
+            "status IN ('open','fixed','ignored','environment')", name="problem_status"
+        ),
+    )
+    fingerprint: Mapped[str] = mapped_column(String(64))
+    source: Mapped[str] = mapped_column(String(12))
+    kind: Mapped[str] = mapped_column(String(16))
+    tool: Mapped[str] = mapped_column(String(80), default="", server_default="")
+    code: Mapped[str] = mapped_column(String(80), default="", server_default="")
+    summary: Mapped[str] = mapped_column(String(300))
+    detail: Mapped[str] = mapped_column(Text, default="", server_default="")
+    expected: Mapped[str] = mapped_column(Text, default="", server_default="")
+    status: Mapped[str] = mapped_column(String(16), default="open", server_default="open")
+    note: Mapped[str] = mapped_column(Text, default="", server_default="")
+    count: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
+    reporters: Mapped[list] = mapped_column(JSON, default=list)
+    last_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    version: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
+
+
+class AnswerRating(Scoped, Base):
+    """The asker's verdict on one answer: what makes an expert (model + contract) useful."""
+
+    __tablename__ = "answer_ratings"
+    __table_args__ = scoped_constraints(
+        "answer_ratings",
+        reference("question_id", "tasks"),
+        reference("expert_id", "actors"),
+        reference("rater_id", "actors"),
+        UniqueConstraint("project_id", "question_id", "attempt", name="one_rating_per_answer"),
+        CheckConstraint("verdict IN ('helpful','partial','unhelpful')", name="rating_verdict"),
+    )
+    question_id: Mapped[str] = mapped_column(String(36))
+    expert_id: Mapped[str] = mapped_column(String(36))
+    rater_id: Mapped[str] = mapped_column(String(36))
+    attempt: Mapped[int] = mapped_column(Integer)
+    verdict: Mapped[str] = mapped_column(String(16))
+    reason: Mapped[str] = mapped_column(String(24), default="", server_default="")
+    tried: Mapped[str] = mapped_column(Text, default="", server_default="")
+    note: Mapped[str] = mapped_column(Text, default="", server_default="")
+    model: Mapped[str] = mapped_column(String(120), default="", server_default="")
+    contract_version: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    calibration: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")

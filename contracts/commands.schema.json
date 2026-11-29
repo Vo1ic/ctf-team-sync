@@ -770,7 +770,7 @@
     "properties": {
       "question": {
         "description": "One general question about a technique or tool, with no target, data, paths, addresses or flags",
-        "maxLength": 500,
+        "maxLength": 900,
         "minLength": 10,
         "pattern": "\\S",
         "title": "Question",
@@ -838,6 +838,12 @@
         "description": "Ask even though a similar question was already answered lately",
         "title": "Allow Duplicate",
         "type": "boolean"
+      },
+      "calibration": {
+        "default": false,
+        "description": "People only: a test question that checks the expert model before the real work (needs no challenge or task)",
+        "title": "Calibration",
+        "type": "boolean"
       }
     },
     "required": [
@@ -875,6 +881,13 @@
         "default": "",
         "maxLength": 100000,
         "title": "Evidence",
+        "type": "string"
+      },
+      "model": {
+        "default": "",
+        "description": "The model you run on, as you know it (for the team's statistics)",
+        "maxLength": 120,
+        "title": "Model",
         "type": "string"
       }
     },
@@ -1043,9 +1056,17 @@
       },
       "ttl_seconds": {
         "default": 120,
-        "maximum": 600,
+        "maximum": 1800,
         "minimum": 30,
         "title": "Ttl Seconds",
+        "type": "integer"
+      },
+      "quiet_minutes": {
+        "default": 0,
+        "description": "Announce that you will make no tool calls for this long (a command that runs >5 min): you are not counted as silent until it ends, plus 10 minutes.",
+        "maximum": 240,
+        "minimum": 0,
+        "title": "Quiet Minutes",
         "type": "integer"
       }
     },
@@ -1667,6 +1688,499 @@
       "stage"
     ],
     "title": "MessageAck",
+    "type": "object"
+  },
+  "claim.acquire": {
+    "additionalProperties": false,
+    "description": "Take a named direction so nobody else starts it meanwhile.",
+    "properties": {
+      "name": {
+        "description": "e.g. \"tunnel\", \"full TCP scan\", \"hypothesis:sqli-login\"",
+        "maxLength": 120,
+        "minLength": 3,
+        "pattern": "\\S",
+        "title": "Name",
+        "type": "string"
+      },
+      "ttl_seconds": {
+        "default": 1800,
+        "maximum": 14400,
+        "minimum": 60,
+        "title": "Ttl Seconds",
+        "type": "integer"
+      },
+      "note": {
+        "default": "",
+        "maxLength": 300,
+        "title": "Note",
+        "type": "string"
+      },
+      "task_id": {
+        "anyOf": [
+          {
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "title": "Task Id"
+      },
+      "resource": {
+        "default": "",
+        "description": "The shared thing (a hash, host, container): same resource = same claim",
+        "maxLength": 120,
+        "title": "Resource",
+        "type": "string"
+      },
+      "kind": {
+        "default": "direction",
+        "enum": [
+          "direction",
+          "job"
+        ],
+        "title": "Kind",
+        "type": "string"
+      },
+      "allow_overlap": {
+        "default": false,
+        "description": "Take it although a similar direction is held by someone",
+        "title": "Allow Overlap",
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "name"
+    ],
+    "title": "ClaimAcquire",
+    "type": "object"
+  },
+  "claim.renew": {
+    "additionalProperties": false,
+    "properties": {
+      "expected_version": {
+        "minimum": 1,
+        "title": "Expected Version",
+        "type": "integer"
+      },
+      "ttl_seconds": {
+        "default": 1800,
+        "maximum": 14400,
+        "minimum": 60,
+        "title": "Ttl Seconds",
+        "type": "integer"
+      },
+      "note": {
+        "anyOf": [
+          {
+            "maxLength": 300,
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "title": "Note"
+      }
+    },
+    "required": [
+      "expected_version"
+    ],
+    "title": "ClaimRenew",
+    "type": "object"
+  },
+  "claim.release": {
+    "additionalProperties": false,
+    "properties": {
+      "expected_version": {
+        "minimum": 1,
+        "title": "Expected Version",
+        "type": "integer"
+      },
+      "note": {
+        "default": "",
+        "maxLength": 300,
+        "title": "Note",
+        "type": "string"
+      }
+    },
+    "required": [
+      "expected_version"
+    ],
+    "title": "ClaimRelease",
+    "type": "object"
+  },
+  "scope.approve": {
+    "additionalProperties": false,
+    "properties": {
+      "note": {
+        "default": "",
+        "description": "What exactly is authorised (targets, services, window)",
+        "maxLength": 500,
+        "title": "Note",
+        "type": "string"
+      }
+    },
+    "title": "ScopeDecision",
+    "type": "object"
+  },
+  "scope.revoke": {
+    "additionalProperties": false,
+    "properties": {
+      "note": {
+        "default": "",
+        "description": "What exactly is authorised (targets, services, window)",
+        "maxLength": 500,
+        "title": "Note",
+        "type": "string"
+      }
+    },
+    "title": "ScopeDecision",
+    "type": "object"
+  },
+  "notice.post": {
+    "additionalProperties": false,
+    "properties": {
+      "text": {
+        "maxLength": 500,
+        "minLength": 1,
+        "pattern": "\\S",
+        "title": "Text",
+        "type": "string"
+      },
+      "pause": {
+        "default": false,
+        "description": "Ask every agent to stop and hand over",
+        "title": "Pause",
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "text"
+    ],
+    "title": "NoticePost",
+    "type": "object"
+  },
+  "notice.clear": {
+    "additionalProperties": false,
+    "properties": {
+      "note": {
+        "default": "",
+        "maxLength": 200,
+        "title": "Note",
+        "type": "string"
+      }
+    },
+    "title": "NoticeClear",
+    "type": "object"
+  },
+  "problem.report": {
+    "additionalProperties": false,
+    "properties": {
+      "kind": {
+        "description": "error: a team-sync tool failed; bug: it did something other than described; confusing: instructions contradict each other; friction: a simple goal needed a clumsy workaround; docs: something is missing in the instructions",
+        "enum": [
+          "error",
+          "bug",
+          "confusing",
+          "friction",
+          "docs"
+        ],
+        "title": "Kind",
+        "type": "string"
+      },
+      "summary": {
+        "maxLength": 300,
+        "minLength": 5,
+        "pattern": "\\S",
+        "title": "Summary",
+        "type": "string"
+      },
+      "tool": {
+        "default": "",
+        "maxLength": 80,
+        "title": "Tool",
+        "type": "string"
+      },
+      "code": {
+        "default": "",
+        "maxLength": 80,
+        "title": "Code",
+        "type": "string"
+      },
+      "detail": {
+        "default": "",
+        "maxLength": 4000,
+        "title": "Detail",
+        "type": "string"
+      },
+      "expected": {
+        "default": "",
+        "maxLength": 2000,
+        "title": "Expected",
+        "type": "string"
+      },
+      "source": {
+        "default": "agent",
+        "enum": [
+          "agent",
+          "auto"
+        ],
+        "title": "Source",
+        "type": "string"
+      }
+    },
+    "required": [
+      "kind",
+      "summary"
+    ],
+    "title": "ProblemReport",
+    "type": "object"
+  },
+  "problem.resolve": {
+    "additionalProperties": false,
+    "properties": {
+      "expected_version": {
+        "minimum": 1,
+        "title": "Expected Version",
+        "type": "integer"
+      },
+      "status": {
+        "enum": [
+          "open",
+          "fixed",
+          "ignored",
+          "environment"
+        ],
+        "title": "Status",
+        "type": "string"
+      },
+      "note": {
+        "default": "",
+        "maxLength": 1000,
+        "title": "Note",
+        "type": "string"
+      }
+    },
+    "required": [
+      "expected_version",
+      "status"
+    ],
+    "title": "ProblemResolve",
+    "type": "object"
+  },
+  "device.update": {
+    "additionalProperties": false,
+    "description": "What one person's device can do; the coordinator assigns work by it.",
+    "properties": {
+      "cpu": {
+        "default": "",
+        "maxLength": 120,
+        "title": "Cpu",
+        "type": "string"
+      },
+      "cores": {
+        "default": 0,
+        "maximum": 1024,
+        "minimum": 0,
+        "title": "Cores",
+        "type": "integer"
+      },
+      "memory_gb": {
+        "default": 0,
+        "maximum": 16384,
+        "minimum": 0,
+        "title": "Memory Gb",
+        "type": "number"
+      },
+      "gpu": {
+        "default": "",
+        "maxLength": 200,
+        "title": "Gpu",
+        "type": "string"
+      },
+      "gpu_memory_gb": {
+        "default": 0,
+        "maximum": 4096,
+        "minimum": 0,
+        "title": "Gpu Memory Gb",
+        "type": "number"
+      },
+      "disk_free_gb": {
+        "default": 0,
+        "maximum": 1000000,
+        "minimum": 0,
+        "title": "Disk Free Gb",
+        "type": "number"
+      },
+      "os": {
+        "default": "",
+        "maxLength": 120,
+        "title": "Os",
+        "type": "string"
+      },
+      "bandwidth_mbps": {
+        "default": 0,
+        "description": "Entered by the person (download speed); 0 = unknown",
+        "maximum": 1000000,
+        "minimum": 0,
+        "title": "Bandwidth Mbps",
+        "type": "number"
+      },
+      "note": {
+        "default": "",
+        "maxLength": 300,
+        "title": "Note",
+        "type": "string"
+      }
+    },
+    "title": "DeviceUpdate",
+    "type": "object"
+  },
+  "question.rate": {
+    "additionalProperties": false,
+    "properties": {
+      "verdict": {
+        "enum": [
+          "helpful",
+          "partial",
+          "unhelpful"
+        ],
+        "title": "Verdict",
+        "type": "string"
+      },
+      "reason": {
+        "default": "",
+        "description": "Required for unhelpful: why the answer did not help",
+        "enum": [
+          "",
+          "refused",
+          "too_generic",
+          "off_topic",
+          "wrong",
+          "incomplete",
+          "other"
+        ],
+        "title": "Reason",
+        "type": "string"
+      },
+      "tried": {
+        "default": "",
+        "description": "Required for unhelpful: what you did with the answer and what happened",
+        "maxLength": 1000,
+        "title": "Tried",
+        "type": "string"
+      },
+      "note": {
+        "default": "",
+        "maxLength": 1000,
+        "title": "Note",
+        "type": "string"
+      },
+      "followup": {
+        "default": "",
+        "description": "partial/unhelpful: one follow-up for the same expert (general words)",
+        "maxLength": 900,
+        "title": "Followup",
+        "type": "string"
+      },
+      "attempt": {
+        "anyOf": [
+          {
+            "minimum": 1,
+            "type": "integer"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "The answer you rate (question.attempts when you read it)",
+        "title": "Attempt"
+      }
+    },
+    "required": [
+      "verdict"
+    ],
+    "title": "QuestionRate",
+    "type": "object"
+  },
+  "question.reopen": {
+    "additionalProperties": false,
+    "properties": {
+      "note": {
+        "default": "",
+        "maxLength": 1000,
+        "title": "Note",
+        "type": "string"
+      },
+      "expert_id": {
+        "anyOf": [
+          {
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "Offer it to this expert only",
+        "title": "Expert Id"
+      }
+    },
+    "title": "QuestionReopen",
+    "type": "object"
+  },
+  "question.close": {
+    "additionalProperties": false,
+    "properties": {
+      "note": {
+        "default": "",
+        "maxLength": 1000,
+        "title": "Note",
+        "type": "string"
+      }
+    },
+    "title": "QuestionClose",
+    "type": "object"
+  },
+  "expert.resume": {
+    "additionalProperties": false,
+    "properties": {
+      "note": {
+        "default": "",
+        "maxLength": 1000,
+        "title": "Note",
+        "type": "string"
+      }
+    },
+    "title": "ExpertResume",
+    "type": "object"
+  },
+  "contract.update": {
+    "additionalProperties": false,
+    "properties": {
+      "expected_version": {
+        "minimum": 1,
+        "title": "Expected Version",
+        "type": "integer"
+      },
+      "text": {
+        "description": "The new contract; empty restores the built-in default",
+        "maxLength": 20000,
+        "title": "Text",
+        "type": "string"
+      }
+    },
+    "required": [
+      "expected_version",
+      "text"
+    ],
+    "title": "ContractUpdate",
     "type": "object"
   }
 }

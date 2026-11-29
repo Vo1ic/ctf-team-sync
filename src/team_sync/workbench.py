@@ -273,6 +273,10 @@ def workspace(core, db, project, actor, query):
     if len(pending["items"]) > 3 or pending.get("has_more"):
         pending["see"] = "get_attention (full list, acknowledge there)"
         pending["has_more"] = True
+    else:  # the digest showed everything: nothing is new for you any more
+        from team_sync.pulse import mark_attention_seen
+
+        mark_attention_seen(db, actor, timestamp)
     pending["items"] = pending["items"][:3]
     pending.pop("policy", None)
     pending.pop("server_time", None)
@@ -354,10 +358,11 @@ def workspace(core, db, project, actor, query):
             .where(m.Flag.verification_status == "unverified")
             .order_by(m.Flag.created_at, m.Flag.id)
         )
-    names = {
-        item.id: item.name
+    everyone = {
+        item.id: item
         for item in db.scalars(select(m.Actor).where(m.Actor.project_id == project.id))
     }
+    names = {item_id: item.name for item_id, item in everyone.items()}
     for block in content.values():
         for item in block.get("items", []):
             if item.get("assignee_id") in names:
@@ -382,6 +387,9 @@ def workspace(core, db, project, actor, query):
             )
         )
     }
+    from team_sync.pulse import job_windows, liveness, mark_events_seen
+
+    jobs = job_windows(db, project.id, timestamp)
     team = []
     for other_id, other_name in names.items():
         if other_id == actor.id:
@@ -398,6 +406,7 @@ def workspace(core, db, project, actor, query):
                 "task_id": entry.task_id if entry else None,
                 "last_action": last.type if last else None,
                 "last_action_at": last.created_at.isoformat() if last else None,
+                **liveness(everyone[other_id], timestamp, jobs.get(other_id)),
             }
         )
     team.sort(key=lambda row: row["last_action_at"] or "", reverse=True)
@@ -422,9 +431,12 @@ def workspace(core, db, project, actor, query):
                     m.Event.type.not_in(ROUTINE),
                 )
                 .order_by(m.Event.seq)
-                .limit(30)
+                .limit(31)
             )
         ]
+    changes_more = changes is not None and len(changes) > 30
+    if changes_more:
+        changes = changes[:30]
     owner = core.get(db, m.Actor, project.id, actor.owner_id) if actor.owner_id else None
     me = brief(actor)
     if owner:
@@ -565,6 +577,15 @@ def workspace(core, db, project, actor, query):
         # Claims are long free text; at a tiny budget say so instead of overflowing.
         result["claims_omitted"] = len(result.pop("claims"))
         result["truncated"] = True
+    # team_changes restarts only from what was really shown: a cut list says where to go on.
+    shown = result.get("changes")
+    if shown is not None and (changes_more or len(shown) < len(changes)):
+        seen_to = shown[-1]["seq"] if shown else query.since
+        result["changes_more"] = True
+        result["changes_next_since"] = seen_to
+    else:
+        seen_to = project.event_seq
+    mark_events_seen(db, actor, seen_to)
     return result
 
 

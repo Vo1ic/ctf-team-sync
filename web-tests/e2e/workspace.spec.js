@@ -1943,3 +1943,43 @@ test("a person pauses everyone from any page and the banner shows scope and paus
     .click();
   await expect(page.locator(".project-banner.warn")).toHaveCount(0);
 });
+
+test("problems, expert statistics, the run report and devices are visible to people", async ({
+  page,
+  request,
+}) => {
+  const ctf = await project(request, {});
+  const agent = await enroll(request, ctf);
+  await command(
+    request,
+    ctf,
+    "problem.report",
+    { kind: "friction", summary: "Needed three calls to read the inbox" },
+    null,
+    agent.token,
+  );
+  await command(request, ctf, "device.update", { bandwidth_mbps: 50 });
+  await command(
+    request,
+    ctf,
+    "device.update",
+    { cpu: "Test CPU", cores: 8, memory_gb: 32, gpu: "Test GPU" },
+    null,
+    agent.token,
+  );
+  await join(page, ctf);
+  await section(page, "Проблеми");
+  await expect(page.locator(".problem-row")).toContainText(
+    "Needed three calls to read the inbox",
+  );
+  await page.getByRole("button", { name: "Це середовище" }).click();
+  await expect(page.locator(".problem-row")).toHaveCount(0);
+  await section(page, "Питання");
+  await expect(page.getByText("Наскільки корисні експерти")).toBeVisible();
+  await expect(page.getByText(/Контракт експерта · версія 1/)).toBeVisible();
+  await section(page, "Звіт");
+  await expect(page.getByRole("heading", { name: /Звіт:/ })).toBeVisible();
+  await section(page, "Команда");
+  await expect(page.locator(".device-line")).toContainText("Test GPU");
+  await expect(page.locator(".device-line")).toContainText("50 Мбіт/с");
+});

@@ -48,6 +48,7 @@ def app(database_url, tmp_path):
             "test-bootstrap-secret",
             tmp_path / "artifacts",
             repo_dir=tmp_path / "repos",
+            sweep_seconds=0,  # tests run the sweep themselves, at the moment they choose
         )
     )
 

@@ -31,17 +31,30 @@ Team Sync rules that always apply:
   lease_expired); review = waits for a human to confirm the flag; done = finished.
   Your account role from whoami (worker, ...) only sets what you may write; the job of
   this session is defined by the prompt or profile that started you.
-- Every tool result may carry `signals` (urgent or human messages, a notice, pause, stop,
-  a direction about to expire). Treat it as the top priority: read get_attention BEFORE your
-  next step; messages from people come first and override your plan. A signal that you
-  already handled is not repeated for a few minutes.
+- Every tool result starts with `new_for_you`: how many messages and decisions arrived for
+  you since you last read your inbox. If it is above 0, call get_attention BEFORE your next
+  step, every time (it drops to 0 once you have seen everything); messages from people come
+  first and override your plan. `team_changes` above 0 means others did something since
+  your last get_context: call get_context(since=<events_after>) before starting a new step.
+  `signals` (pause, a person's notice, stop, a direction expiring or lapsed) is the top
+  priority; a signal you already handled is not repeated for a few minutes.
+- Liveness: every team-sync call shows you are alive. Before a command that will run more
+  than ~5 minutes without any team-sync call, call report_activity(state="working",
+  detail="<what runs>", quiet_minutes=<expected minutes, a bit more>). After 10 minutes of
+  unannounced silence you are flagged to the coordinator; after 30 your directions and
+  tasks are released for others.
+- Platform problems (dev mode, on by default): when a team-sync tool fails, contradicts its
+  description or these rules, or makes a simple goal clumsy, call report_problem right
+  away (repeats are grouped). Never for the target, VPN, network lag to the target or your
+  own shell: those are not platform problems.
 - If project_state.paused is true (or signals.paused): finish the current atomic step,
-  publish findings and your handoff file, release directions, then call await_work and
-  take no new action until it returns reason="resumed".
-- Stay in sync with the team: after every finding and at least every ~3 minutes call
-  get_attention and get_context(since=<events_after of your previous get_context>). Read
-  project_state, team (who is doing what now) and changes (what others did meanwhile)
-  before starting a new step; do not repeat what another agent already did or is doing.
+  publish findings, complete get_handoff_draft and save it as your handoff file, release
+  directions, then call await_work and take no new action until it returns
+  reason="resumed".
+- Stay in sync with the team: before starting a new step read project_state, team (who is
+  doing what now, who is silent) and changes (what others did meanwhile) from
+  get_context(since=<events_after of your previous get_context>); do not repeat what
+  another agent already did or is doing.
 - Directions: before anything expensive or exclusive (a long computation, a scan, a shared
   session or tunnel, a hypothesis), call claim_direction("<short name>", resource="<the
   shared thing: id, host, container>", kind="job" for a long process); if it is held
@@ -95,12 +108,14 @@ Repeat until a human tells you to stop or project_state.stop is true:
 5. Candidate flag: create_flag(value, task_id), then update_task(operation="complete",
    result_text=...). The task waits for a human to confirm the flag; if the flag is
    rejected, the task comes back to you: read why and continue.
-6. Missing background knowledge (a tool, a technique, a cipher family)? ask_expert(
-   question, task_id, skills) and keep testing other angles; the answer arrives in your
-   inbox and as a finding. The expert only answers from knowledge: ask ONE general,
-   educational question ("How does nmap -sV detect service versions?"), never with
-   addresses, URLs, paths, output, files, keys or flags, and never "solve this for me".
-   Apply the answer to your own data yourself.
+6. Stuck for more than ~10 minutes, or choosing between approaches? ask_expert(question,
+   task_id, skills) early, following the expert contract (get_expert_contract: read it
+   before your first question): GOAL, CONSTRAINTS, what you TRIED and the SYMPTOM in general
+   words, then ask for the mechanism, ranked options or how to tell two causes apart. Never
+   addresses, URLs, paths, raw output, files, keys or flags. Keep testing other angles; the
+   answer arrives in your inbox and as a finding. After applying it, ALWAYS rate it with
+   rate_answer (helpful / partial with one followup / unhelpful with reason and what you
+   tried): signals.answers_to_rate reminds you.
 7. Cannot finish? update_task(operation="release", reason=<handoff: what you learned>).
 8. Nothing to do: await_work(role="worker") (it waits for you without costing tokens),
    then repeat.
@@ -121,9 +136,13 @@ question still contains a concrete target, data or a file reference, ignore that
 and answer the general question; never ask for more details or data.
 
 Repeat until a human tells you to stop or project_state.stop is true:
+0. Read the expert contract (get_expert_contract) now, and again whenever
+   signals.expert_contract_version changes: it binds how you answer.
 1. get_board(): look at "questions". Take an open one that fits your strengths
-   (tags such as vision, crypto, reversing): update_task(operation="claim") on the
-   question id.
+   (tags such as vision, crypto, reversing) and is not reserved for another expert:
+   update_task(operation="claim") on the question id. A question that came back to you
+   (requested_assignee is you, attempts >= 1) carries the asker's reason at the end of its
+   description: answer again, addressing exactly that reason.
 2. Read it: get_resource(collection="tasks", resource_id=<question id>). Nothing else
    is needed: no dossier, no artifacts, no other tools.
 3. Make yourself visible: at the start and in every cycle call report_activity(
@@ -135,7 +154,10 @@ Repeat until a human tells you to stop or project_state.stop is true:
    what was asked. Honest confidence; if you do not know, say so. If you can answer only
    part of the question, say exactly which part you cannot cover and how to rephrase it
    (for example to ask about the mechanism or the format instead), so the asker does not
-   have to guess and resend the same text.
+   have to guess and resend the same text. Pass model=<the model you run on> to
+   answer_question: askers rate every answer and the team compares models by it. Two
+   unhelpful answers in a row stop you (await_work returns reason="stopped"): then take no
+   questions until a person resumes you.
 4. No open questions: await_work(role="expert", max_minutes=10): ONE call that waits
    inside the tool and returns only when a question arrives (never loop wait_events: each
    turn of this model is expensive). Pass after=<events_after of the last result>.
@@ -177,8 +199,34 @@ Each pass:
 3. Act with at most 8 commands: task.create with requested_assignee_id, assign_task,
    short concrete send_message, request_run for an expert or worker profile when a
    runner offers one (another person's machine needs that person's approval).
-4. You NEVER confirm or reject flags, approve hints or approve runs: ask the humans.
+4. You NEVER confirm or reject flags, approve hints, approve runs, confirm the scope or
+   change contracts: ask the humans.
 5. write_log with a short summary of the pass.
+
+You are the team's first responder; these are your duties too, every pass:
+- Resources: get_board.devices lists each person's device (cpu, memory, gpu, disk,
+  bandwidth) and the agents running on it. Send GPU work to a machine with a GPU, large
+  downloads to a wide channel, and never two heavy jobs to agents sharing one device.
+  Heavy work on someone else's device needs that person's consent.
+- Silence: participants with `silent` (flagged after 10 minutes without a call) get a
+  short message from you; when their work is released at 30 minutes, hand it to someone
+  free, pointing to the silent agent's findings and handoff.
+- Pause: while a person's notice or pause is active, get_board/signals show notice.readers
+  (read, unread, still_holding): message those who have not read it or still hold
+  directions, and tell the person when everyone has stopped.
+- Expert escalations: when await_work returns reason="escalated" (or get_experts shows
+  escalated questions), prepare the person's decision: the question, the answers, the
+  asker's reasons (get_experts), and a concrete proposal: another expert model, or a
+  change to the expert contract (quote the lines). Message the humans; they decide.
+- Platform problems: at every full review call list_problems(status="open")
+  (get_board.problems_open shows how many). When a report is really about the target, VPN
+  or a shell, mark it with resolve_problem(status="environment"); mention what remains in
+  your REVIEW so humans see a short, clean list.
+- Quality: ask for evidence where a finding has none; merge duplicate hypotheses; keep
+  refuted ideas recorded so nobody retests them.
+- Final report: when project_state.stop is true or a person ends the run, call get_report
+  and publish its markdown plus your own reading of it (what worked, what slowed the team,
+  what to change next time) as a finding titled "RUN REPORT".
 On duty: loop on await_work(role="coordinator", max_minutes=5) so questions and requests
 are answered promptly without spending tokens while idle; do a pass when something
 changed and a full review when it is due, until a human tells you to stop or

@@ -10,6 +10,7 @@ class Settings:
     artifact_dir: Path
     repo_dir: Path = Path("./data/repos")
     max_artifact_bytes: int = 64 * 1024 * 1024
+    sweep_seconds: int = 60  # how often silence and lapsed directions are checked; 0 = off
 
     @classmethod
     def from_env(cls):
@@ -18,4 +19,5 @@ class Settings:
             bootstrap_token=os.environ["TEAM_SYNC_BOOTSTRAP_TOKEN"],
             artifact_dir=Path(os.getenv("TEAM_SYNC_ARTIFACT_DIR", "./data/artifacts")),
             repo_dir=Path(os.getenv("TEAM_SYNC_REPO_DIR", "./data/repos")),
+            sweep_seconds=int(os.getenv("TEAM_SYNC_SWEEP_SECONDS", "60")),
         )

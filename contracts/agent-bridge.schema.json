@@ -70,7 +70,15 @@
             "scope.approve",
             "scope.revoke",
             "notice.post",
-            "notice.clear"
+            "notice.clear",
+            "problem.report",
+            "problem.resolve",
+            "device.update",
+            "question.rate",
+            "question.reopen",
+            "question.close",
+            "expert.resume",
+            "contract.update"
           ],
           "title": "Operation",
           "type": "string"

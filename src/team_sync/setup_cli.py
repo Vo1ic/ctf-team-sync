@@ -99,6 +99,17 @@ def add_parsers(commands):
     )
     connect.add_argument("--dir", default=".", help="Folder the agent will be started in")
     connect.add_argument("--name", default="team-sync", help="MCP server name in the host")
+    connect.add_argument(
+        "--bandwidth",
+        type=float,
+        default=0,
+        help="Your download speed in Mbit/s (the coordinator assigns large downloads by it)",
+    )
+    connect.add_argument(
+        "--no-device",
+        action="store_true",
+        help="Do not record this machine's CPU, memory, GPU and free disk for the coordinator",
+    )
 
     credential = commands.add_parser(
         "git-credential",
@@ -562,6 +573,8 @@ def connect(args):
     for host, target, note in written:
         print(f"MCP team-sync for {host} {note}: {target}")
     print(f"Project: {resolved.project_name}; access file: {path}")
+    if not args.no_device:
+        record_device(resolved, folder, args.bandwidth)
     print(f"Folder marker: {marker} (a session whose MCP serves another project is blocked)")
     for host in hosts:
         for item in pinned_elsewhere(host, folder, resolved.project_id):
@@ -582,6 +595,36 @@ def connect(args):
     print("  3. Then give it a prompt from the web page «Промпти».")
     print(f"Check any time: team-sync-agent doctor --dir {folder}")
     return 0
+
+
+def record_device(resolved, folder, bandwidth):
+    """One account per device: what this machine can do goes to the person's account."""
+    from team_sync import device
+
+    info = device.describe(folder)
+    if bandwidth:
+        info["bandwidth_mbps"] = bandwidth
+    key = "device-" + hashlib.sha256(json.dumps(info, sort_keys=True).encode()).hexdigest()[:24]
+    with httpx.Client(timeout=20) as http:
+        _, error = command(http, resolved, "device.update", info, key)
+    if error:
+        print(f"Device not recorded ({error.code}): {error.detail}")
+        return
+    shown = ", ".join(
+        str(part)
+        for part in (
+            info["cpu"],
+            f"{info['cores']} cores",
+            f"{info['memory_gb']} GB",
+            info["gpu"] or "no GPU found",
+            f"{info['disk_free_gb']} GB free",
+        )
+        if part
+    )
+    print(f"Device recorded for the coordinator: {shown}")
+    if not bandwidth:
+        print("  Add your download speed: connect ... --bandwidth <Mbit/s>, or «Мій пристрій» in")
+        print("  the web («Команда»). Two devices of one person = two accounts (Vo1ic, Vo1icPC).")
 
 
 def git_credential(args):

@@ -46,6 +46,12 @@ class FleetOperations:
         if len(text) > 120:
             cut = text[:120].rsplit(" ", 1)[0].rstrip(",.;:")
             title = (cut or text[:120]) + "…"
+        if data.calibration:
+            from team_sync.experts import CALIBRATION_PREFIX
+
+            if actor.kind != "human":
+                fail(403, "human_required", "Calibration questions are asked by people")
+            title = f"{CALIBRATION_PREFIX} {title}"
         for question in open_questions:
             if question.title.strip().casefold() == title.casefold():
                 fail(
@@ -54,7 +60,7 @@ class FleetOperations:
                     "You already asked this question; wait for the answer",
                     existing_id=question.id,
                 )
-        if not data.allow_duplicate:
+        if not data.allow_duplicate and not data.calibration:
             similar = self.similar_answered(db, project, text)
             if similar:
                 fail(
@@ -93,6 +99,10 @@ class FleetOperations:
             fail(422, "not_a_question", "Only a question task takes an answer")
         if question.status == "done":
             fail(409, "already_answered", "This question already has an answer")
+        if question.escalation:
+            fail(409, "question_escalated", "A person decides about this question first")
+        if actor.expert_stopped_at is not None and actor.kind != "human":
+            fail(423, "expert_stopped", "You are stopped as an expert until a person resumes you")
         timestamp = db.scalar(select(func.clock_timestamp()))
         holds_lease = (
             question.status == "running"
@@ -121,6 +131,10 @@ class FleetOperations:
             )
         question.status, question.assignee_id, question.lease_until = "done", actor.id, None
         question.result = data.answer
+        question.attempts += 1
+        question.answer_model = data.model.strip()
+        question.answer_contract_version = project.expert_contract_version
+        question.rating = ""
         question.version += 1
         asker = question.created_by_id
         if asker and asker != actor.id:
@@ -131,7 +145,9 @@ class FleetOperations:
                 asker,
                 f"{actor.name} відповів на питання «{question.title}» "
                 f"(впевненість: {CONFIDENCE[data.confidence]}). Повна відповідь — знахідка "
-                f"{finding.id}:\n\n{data.answer[:1500]}",
+                f"{finding.id}:\n\n{data.answer[:1500]}\n\nОціни її: rate_answer(question_id="
+                f'"{question.id}", attempt={question.attempts}, verdict="helpful|partial|'
+                'unhelpful", ...): це вирішує, яку модель і контракт команда залишить.',
                 question,
                 "result",
                 "urgent",
@@ -618,12 +634,23 @@ class FleetOperations:
         ):
             if name(actor_id):
                 found.setdefault(actor_id, name(actor_id))
-        return sorted(found.values())
+        stopped = set(
+            db.scalars(
+                select(m.Actor.id).where(
+                    m.Actor.project_id == project_id, m.Actor.expert_stopped_at.is_not(None)
+                )
+            )
+        )
+        return sorted(name for actor_id, name in found.items() if actor_id not in stopped)
 
     def board(self, project_id, token):
         """Whole team state in one bounded response, for coordinators and humans."""
-        with self.context(project_id, token) as (db, project, _):
+        from team_sync.pulse import devices, job_windows, liveness, mark_events_seen
+
+        with self.context(project_id, token) as (db, project, viewer):
             now = db.scalar(select(func.clock_timestamp()))
+            mark_events_seen(db, viewer, project.event_seq)
+            jobs = job_windows(db, project.id, now)
             actors = {
                 item.id: item
                 for item in db.scalars(select(m.Actor).where(m.Actor.project_id == project.id))
@@ -679,6 +706,15 @@ class FleetOperations:
                     "requested_assignee": name(task.requested_assignee_id),
                     "priority": task.priority,
                     **({"tags": task.tags} if task.tags else {}),
+                    **(
+                        {
+                            "attempts": task.attempts,
+                            "rating": task.rating,
+                            "escalation": task.escalation,
+                        }
+                        if task.kind == "question"
+                        else {}
+                    ),
                 }
 
             runners = list(db.scalars(select(m.Runner).where(m.Runner.project_id == project.id)))
@@ -732,10 +768,20 @@ class FleetOperations:
                         "role": a.role,
                         "activity": activities[a.id].state if a.id in activities else None,
                         "detail": activities[a.id].detail if a.id in activities else None,
+                        **({"person": name(a.owner_id)} if a.owner_id else {}),
+                        **liveness(a, now, jobs.get(a.id)),
                     }
                     for a in actors.values()
                     if a.active
                 ],
+                # What each person's device can do and which agents share it: assign heavy
+                # work (GPU, large downloads) by this, never two GPU jobs on one card.
+                "devices": devices(db, project.id),
+                "problems_open": db.scalar(
+                    select(func.count()).where(
+                        m.Problem.project_id == project.id, m.Problem.status == "open"
+                    )
+                ),
                 # Questions wait forever when nobody can answer: say so up front. An expert is a
                 # runner profile, or a session that announced itself or answered lately.
                 "experts_available": bool(expert_names)

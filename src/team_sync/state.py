@@ -21,9 +21,10 @@ CHANGED_TEXT = (
 )
 
 PAUSE_TEXT = (
-    "Людина призупинила роботу: закінчи поточний атомарний крок, опублікуй знахідки й файл "
-    "стану (notes/handoff/<позивний>.md), звільни напрямки й чекай через await_work, поки "
-    "паузу не знімуть. Нових дій проти цілі не починай."
+    "Людина призупинила роботу: закінчи поточний атомарний крок, опублікуй знахідки, візьми "
+    "get_handoff_draft, доповни й збережи його як notes/handoff/<позивний>.md, звільни "
+    "напрямки й чекай через await_work, поки паузу не знімуть. Нових дій проти цілі не "
+    "починай."
 )
 
 STOP_TEXT = (
@@ -87,6 +88,11 @@ def project_state(db, project):
             total and not stop and (last_review is None or now - last_review > REVIEW_EVERY)
         ),
     }
+    # Dev mode (on unless switched off): agents also report platform problems and friction.
+    state["dev_mode"] = bool((project.capabilities or {}).get("dev_mode", True))
+    from team_sync import contract
+
+    state["expert_contract"] = contract.summary(project)
     if stop:
         state["instruction"] = STOP_TEXT
     if project.paused:

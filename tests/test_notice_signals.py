@@ -108,7 +108,7 @@ def test_messages_can_be_addressed_to_a_group(client, project):
     assert to_holder["sent"] == 1 and held["holder_id"] == worker["actor"]["id"]
     decide = {"body": "Need a decision", "audience": "role:coordinator"}
     to_lead = cmd(client, project, "message.send", decide, token=worker["token"])
-    assert to_lead["sent"] == 1
+    assert to_lead["sent"] == 2  # the coordinator and the owner
     missing = {"body": "x", "audience": "claim:nothing-here"}
     nobody = execute(client, project, "message.send", missing, token=worker["token"])
     assert nobody.status_code == 404 and nobody.json()["code"] == "no_recipients"
@@ -296,3 +296,19 @@ def test_review_findings_regressions(client, project):
     small = get(client, project, agent["token"], "/agent-context", max_chars=4000)
     state = small["project_state"]
     assert state["paused"] is True and state["notice"]["text"] == "Stop and hand over"
+
+
+def test_group_and_overlap_edges(client, project):
+    worker = enroll(client, project, "Worker")
+    # role:coordinator reaches the owner, who leads the project.
+    lead = {"body": "Need a decision", "audience": "role:coordinator"}
+    sent = cmd(client, project, "message.send", lead, token=worker["token"])
+    assert sent["sent"] == 1
+    # A one-letter fragment does not match every direction.
+    cmd(client, project, "claim.acquire", {"name": "alpha box"}, token=worker["token"])
+    short = {"body": "x", "audience": "claim:a"}
+    assert execute(client, project, "message.send", short).status_code == 404
+    # Half the words in common is not "the same direction".
+    other = enroll(client, project, "Other")
+    cmd(client, project, "claim.acquire", {"name": "nmap scan web"}, token=worker["token"])
+    cmd(client, project, "claim.acquire", {"name": "nmap scan smb"}, token=other["token"])

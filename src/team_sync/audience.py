@@ -31,13 +31,16 @@ def resolve(core, db, project, actor, audience, now):
     elif kind == "claim":
         key = name_key(value)
         for claim in active_claims(db, project.id, now, limit=5000):
-            if claim["id"] == value or (key and key in name_key(claim["name"])):
+            # An exact id, or a name fragment long enough not to match everything.
+            if claim["id"] == value or (len(key) >= 3 and key in name_key(claim["name"])):
                 ids.add(claim["holder_id"])
         label = f"holders of «{value}»"
     elif kind == "role" and value in ROLES:
+        # The owner leads the project too: "role:coordinator" means "whoever decides".
+        roles = {"owner", "coordinator"} if value == "coordinator" else {value}
         ids.update(
             db.scalars(
-                select(m.Actor.id).where(m.Actor.project_id == project.id, m.Actor.role == value)
+                select(m.Actor.id).where(m.Actor.project_id == project.id, m.Actor.role.in_(roles))
             )
         )
         label = f"role {value}"

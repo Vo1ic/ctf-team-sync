@@ -2419,3 +2419,42 @@ kbd {
   border-color: #4a8fc4;
   background: rgba(74, 143, 196, 0.14);
 }
+
+/* ----- liveness, devices, platform problems ----- */
+.banner-readers {
+  flex-basis: 100%;
+  opacity: 0.85;
+}
+.liveness,
+.device-line {
+  display: block;
+  margin: 4px 0;
+}
+.problem-detail {
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 180px;
+  overflow: auto;
+  font-size: 12px;
+  padding: 8px;
+  border-radius: 8px;
+  background: var(--surface-hover);
+}
+
+/* ----- expert statistics ----- */
+.data-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+.data-table th,
+.data-table td {
+  text-align: left;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+}
+.panel .data-table {
+  display: block;
+  overflow-x: auto;
+}

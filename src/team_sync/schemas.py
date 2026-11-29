@@ -155,7 +155,12 @@ class ActivityReport(Input):
     state: Literal["idle", "working", "waiting_human", "blocked", "ready"]
     detail: Annotated[str, Field(max_length=300)] = ""
     task_id: ID | None = None
-    ttl_seconds: Annotated[int, Field(ge=30, le=600)] = 120
+    ttl_seconds: Annotated[int, Field(ge=30, le=1800)] = 120
+    quiet_minutes: Annotated[int, Field(ge=0, le=240)] = Field(
+        0,
+        description="Announce that you will make no tool calls for this long (a command that "
+        "runs >5 min): you are not counted as silent until it ends, plus 10 minutes.",
+    )
 
 
 class ReviewRequest(Input):
@@ -276,7 +281,7 @@ class QuestionAsk(Input):
 
     No details, no output, no files: the expert never sees your target or your data."""
 
-    question: Annotated[str, Field(min_length=10, max_length=500, pattern=r"\S")] = Field(
+    question: Annotated[str, Field(min_length=10, max_length=900, pattern=r"\S")] = Field(
         description="One general question about a technique or tool, with no target, data, "
         "paths, addresses or flags"
     )
@@ -288,6 +293,11 @@ class QuestionAsk(Input):
         default=False,
         description="Ask even though a similar question was already answered lately",
     )
+    calibration: bool = Field(
+        False,
+        description="People only: a test question that checks the expert model before the "
+        "real work (needs no challenge or task)",
+    )
 
     @field_validator("question")
     @classmethod
@@ -296,7 +306,7 @@ class QuestionAsk(Input):
 
     @model_validator(mode="after")
     def require_scope(self):
-        if not self.challenge_id and not self.task_id:
+        if not self.challenge_id and not self.task_id and not self.calibration:
             raise ValueError("challenge_id or task_id is required")
         return self
 
@@ -306,6 +316,52 @@ class QuestionAnswer(Input):
     answer: Body
     confidence: Literal["low", "medium", "high"] = "medium"
     evidence: Annotated[str, Field(max_length=100_000)] = ""
+    model: Annotated[str, Field(max_length=120)] = Field(
+        "", description="The model you run on, as you know it (for the team's statistics)"
+    )
+
+
+class QuestionRate(Input):
+    verdict: Literal["helpful", "partial", "unhelpful"]
+    reason: Literal["", "refused", "too_generic", "off_topic", "wrong", "incomplete", "other"] = (
+        Field("", description="Required for unhelpful: why the answer did not help")
+    )
+    tried: Annotated[str, Field(max_length=1000)] = Field(
+        "", description="Required for unhelpful: what you did with the answer and what happened"
+    )
+    note: Annotated[str, Field(max_length=1000)] = ""
+    followup: Annotated[str, Field(max_length=900)] = Field(
+        "", description="partial/unhelpful: one follow-up for the same expert (general words)"
+    )
+    attempt: Annotated[int, Field(ge=1)] | None = Field(
+        None, description="The answer you rate (question.attempts when you read it)"
+    )
+
+    @model_validator(mode="after")
+    def explain_unhelpful(self):
+        if self.verdict == "unhelpful" and (not self.reason or len(self.tried.strip()) < 10):
+            raise ValueError("unhelpful needs a reason and what you tried (10+ characters)")
+        return self
+
+
+class QuestionReopen(Input):
+    note: Annotated[str, Field(max_length=1000)] = ""
+    expert_id: ID | None = Field(None, description="Offer it to this expert only")
+
+
+class QuestionClose(Input):
+    note: Annotated[str, Field(max_length=1000)] = ""
+
+
+class ExpertResume(Input):
+    note: Annotated[str, Field(max_length=1000)] = ""
+
+
+class ContractUpdate(Input):
+    expected_version: Version
+    text: Annotated[str, Field(max_length=20000)] = Field(
+        description="The new contract; empty restores the built-in default"
+    )
 
 
 class RunRequest(Input):
@@ -496,6 +552,42 @@ class NoticeClear(Input):
     note: Annotated[str, Field(max_length=200)] = ""
 
 
+class ProblemReport(Input):
+    kind: Literal["error", "bug", "confusing", "friction", "docs"] = Field(
+        description="error: a team-sync tool failed; bug: it did something other than "
+        "described; confusing: instructions contradict each other; friction: a simple goal "
+        "needed a clumsy workaround; docs: something is missing in the instructions",
+    )
+    summary: Annotated[str, Field(min_length=5, max_length=300, pattern=r"\S")]
+    tool: Annotated[str, Field(max_length=80)] = ""
+    code: Annotated[str, Field(max_length=80)] = ""
+    detail: Annotated[str, Field(max_length=4000)] = ""
+    expected: Annotated[str, Field(max_length=2000)] = ""
+    source: Literal["agent", "auto"] = "agent"
+
+
+class ProblemResolve(Input):
+    expected_version: Version
+    status: Literal["open", "fixed", "ignored", "environment"]
+    note: Annotated[str, Field(max_length=1000)] = ""
+
+
+class DeviceUpdate(Input):
+    """What one person's device can do; the coordinator assigns work by it."""
+
+    cpu: Annotated[str, Field(max_length=120)] = ""
+    cores: Annotated[int, Field(ge=0, le=1024)] = 0
+    memory_gb: Annotated[float, Field(ge=0, le=16384)] = 0
+    gpu: Annotated[str, Field(max_length=200)] = ""
+    gpu_memory_gb: Annotated[float, Field(ge=0, le=4096)] = 0
+    disk_free_gb: Annotated[float, Field(ge=0, le=1_000_000)] = 0
+    os: Annotated[str, Field(max_length=120)] = ""
+    bandwidth_mbps: Annotated[float, Field(ge=0, le=1_000_000)] = Field(
+        0, description="Entered by the person (download speed); 0 = unknown"
+    )
+    note: Annotated[str, Field(max_length=300)] = ""
+
+
 class ScopeDecision(Input):
     note: Annotated[str, Field(max_length=500)] = Field(
         default="", description="What exactly is authorised (targets, services, window)"
@@ -564,6 +656,14 @@ class AgentAction(Input):
         "scope.revoke",
         "notice.post",
         "notice.clear",
+        "problem.report",
+        "problem.resolve",
+        "device.update",
+        "question.rate",
+        "question.reopen",
+        "question.close",
+        "expert.resume",
+        "contract.update",
     ]
     resource_id: ID | None = None
     arguments: dict = Field(default_factory=dict)
@@ -599,6 +699,11 @@ class AgentAction(Input):
                 "message.ack",
                 "claim.renew",
                 "claim.release",
+                "problem.resolve",
+                "question.rate",
+                "question.reopen",
+                "question.close",
+                "expert.resume",
             }
             and self.resource_id is None
         ):

@@ -42,6 +42,21 @@ def operation_schemas():
         "submission.create": s.SubmissionCreate,
         "message.send": s.MessageCreate,
         "message.ack": s.MessageAck,
+        "claim.acquire": s.ClaimAcquire,
+        "claim.renew": s.ClaimRenew,
+        "claim.release": s.ClaimRelease,
+        "scope.approve": s.ScopeDecision,
+        "scope.revoke": s.ScopeDecision,
+        "notice.post": s.NoticePost,
+        "notice.clear": s.NoticeClear,
+        "problem.report": s.ProblemReport,
+        "problem.resolve": s.ProblemResolve,
+        "device.update": s.DeviceUpdate,
+        "question.rate": s.QuestionRate,
+        "question.reopen": s.QuestionReopen,
+        "question.close": s.QuestionClose,
+        "expert.resume": s.ExpertResume,
+        "contract.update": s.ContractUpdate,
     }
     schemas = {name: model.model_json_schema() for name, model in models.items()}
     for name, example in EXAMPLES.items():

@@ -64,6 +64,7 @@ class ClaimOperations:
     def signals(self, project_id, token):
         """A tiny status an agent can check cheaply and often: what needs it right now."""
         from team_sync.attention import attention
+        from team_sync.pulse import counters, lapsed_claims, notice_readers
         from team_sync.schemas import AttentionQuery
         from team_sync.state import project_state
 
@@ -71,13 +72,25 @@ class ClaimOperations:
             now = db.scalar(select(func.clock_timestamp()))
             inbox = attention(db, project, actor, AttentionQuery(limit=1))
             state = project_state(db, project)
+            mine = [
+                c for c in active_claims(db, project.id, now, actor.id, limit=5000) if c["mine"]
+            ]
             expiring = [
                 {"id": c["id"], "name": c["name"], "version": c["version"]}
-                for c in active_claims(db, project.id, now, actor.id, limit=5000)
-                if c["mine"] and c["expires_in_seconds"] < 180
+                for c in mine
+                if c["expires_in_seconds"] < 180
             ]
+            held = {name_key(c["name"]) for c in mine}
+            lapsed = [
+                c
+                for c in lapsed_claims(db, project.id, actor.id, now)
+                if name_key(c["name"]) not in held  # taken again since: not lapsed any more
+            ]
+            new_for_you, team_changes = counters(db, project, actor)
             newest = inbox["items"][0] if inbox["items"] else None
             found = {
+                "new_for_you": new_for_you,
+                "team_changes": team_changes,
                 "unread": inbox["total"],
                 "urgent": inbox["urgent_total"],
                 "from_humans": inbox["from_humans_total"],
@@ -95,10 +108,31 @@ class ClaimOperations:
                 "notice": state.get("notice"),
                 "scope_approved": state.get("scope_approved"),
                 "my_claims_expiring": expiring,
+                "my_claims_lapsed": lapsed,
+                "dev_mode": state["dev_mode"],
+                "answers_to_rate": self.answers_to_rate(db, project, actor),
+                "expert_contract_version": project.expert_contract_version,
                 "server_time": now.isoformat(),
             }
+            if actor.expert_stopped_at is not None:
+                found["expert_stopped"] = {
+                    "at": actor.expert_stopped_at.isoformat(),
+                    "reason": actor.expert_stop_reason[:400],
+                }
             if actor.role in {"owner", "coordinator"}:
                 found["review_due"] = state["review_due"]
+                found["silent"] = sorted(
+                    db.scalars(
+                        select(m.Actor.name).where(
+                            m.Actor.project_id == project.id,
+                            m.Actor.kind == "agent",
+                            m.Actor.active.is_(True),
+                            m.Actor.silence_stage > 0,
+                        )
+                    )
+                )
+            if found["notice"] and (actor.kind == "human" or actor.role == "coordinator"):
+                found["notice"] = {**found["notice"], "readers": notice_readers(db, project)}
             return found
 
     def list_claims(self, project_id, token):
@@ -192,7 +226,8 @@ class ClaimOperations:
             )
         ):
             same_resource = bool(resource_key) and other.resource == resource_key
-            similar = len(mine) >= 2 and overlap(mine, words(other.name)) >= 0.5
+            # Strictly more than half the words: "nmap scan web" and "nmap scan smb" differ.
+            similar = len(mine) >= 2 and overlap(mine, words(other.name)) > 0.5
             if not (same_resource or similar):
                 continue
             holder = self.get(db, m.Actor, project.id, other.holder_id)

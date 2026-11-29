@@ -15,16 +15,30 @@ from team_sync.claims import ClaimOperations
 from team_sync.domain import DomainError as DomainError
 from team_sync.domain import digest, fail, record
 from team_sync.editing import EditingOperations, flag_subject, receipt_stage
+from team_sync.experts import ExpertOperations
 from team_sync.fleet import FleetOperations
 from team_sync.graph import GraphOperations
 from team_sync.journal import JournalOperations
 from team_sync.onboarding import OnboardingOperations
+from team_sync.pulse import PulseOperations, mark_attention_seen, touch
 from team_sync.repo_ops import RepoOperations
+from team_sync.report import ReportOperations
 from team_sync.review import ReviewOperations
 from team_sync.settings import Settings
 from team_sync.workflows import WorkflowOperations, actor_records
 
 WRITE_ROLES = {"owner", "coordinator", "worker"}
+# Refusals that prevented duplicated work: counted in the run report.
+COLLISIONS = {
+    "claim_held",
+    "claim_overlap",
+    "duplicate_task",
+    "duplicate_challenge",
+    "duplicate_flag",
+    "duplicate_question",
+    "similar_answered",
+    "task_unavailable",
+}
 LEAD_ROLES = {"owner", "coordinator"}
 
 
@@ -38,6 +52,9 @@ class Core(
     FleetOperations,
     RepoOperations,
     ClaimOperations,
+    PulseOperations,
+    ExpertOperations,
+    ReportOperations,
 ):
     def __init__(self, settings: Settings):
         self.settings = settings
@@ -46,6 +63,7 @@ class Core(
 
     @contextmanager
     def context(self, project_id: str, token: str, *, write=False, roles=None):
+        touch(self.sessions, digest(token))  # every request is a sign of life
         with self.sessions.begin() as db:
             actor = db.scalar(select(m.Actor).where(m.Actor.token_hash == digest(token)))
             if actor is None:
@@ -341,6 +359,14 @@ class Core(
             "scope.revoke": (s.ScopeDecision, self.revoke_scope, LEAD_ROLES),
             "notice.post": (s.NoticePost, self.post_notice, LEAD_ROLES),
             "notice.clear": (s.NoticeClear, self.clear_notice, LEAD_ROLES),
+            "problem.report": (s.ProblemReport, self.report_problem, WRITE_ROLES | {"observer"}),
+            "problem.resolve": (s.ProblemResolve, self.resolve_problem, LEAD_ROLES),
+            "device.update": (s.DeviceUpdate, self.update_device, WRITE_ROLES | {"observer"}),
+            "question.rate": (s.QuestionRate, self.rate_answer, WRITE_ROLES),
+            "question.reopen": (s.QuestionReopen, self.reopen_question, LEAD_ROLES),
+            "question.close": (s.QuestionClose, self.close_question, WRITE_ROLES),
+            "expert.resume": (s.ExpertResume, self.resume_expert, LEAD_ROLES),
+            "contract.update": (s.ContractUpdate, self.update_contract, LEAD_ROLES),
         }
         schema, handler, roles = handlers[operation]
         data = schema.model_validate(arguments)
@@ -357,7 +383,9 @@ class Core(
                 "allow_duplicate": False,
             },
             "flag.create": {"task_id": None},
-            "question.ask": {"allow_duplicate": False},
+            "question.ask": {"allow_duplicate": False, "calibration": False},
+            "activity.report": {"quiet_minutes": 0},
+            "question.answer": {"model": ""},
             "claim.acquire": {
                 "resource": "",
                 "kind": "direction",
@@ -387,6 +415,52 @@ class Core(
             if fingerprint_data.get(field) == default:
                 fingerprint_data.pop(field, None)
         fingerprint = digest(json.dumps([operation, resource_id, fingerprint_data], sort_keys=True))
+        try:
+            return self._run_command(
+                project_id, token, operation, roles, key, fingerprint, handler, data, resource_id
+            )
+        except DomainError as error:
+            if error.code in COLLISIONS:
+                self._note_collision(project_id, token, operation, error, key)
+            raise
+
+    def _note_collision(self, project_id, token, operation, error, key=None):
+        """A refused duplicate is the platform doing its job: keep a trace for the run report
+        (the refused command itself rolled back)."""
+        try:
+            with self.context(project_id, token, write=True) as (db, project, actor):
+                repeated = key and db.scalar(
+                    select(func.count()).where(
+                        m.Event.project_id == project.id,
+                        m.Event.actor_id == actor.id,
+                        m.Event.type == "collision",
+                        m.Event.payload["key"].as_string() == key,
+                    )
+                )
+                if repeated:
+                    return  # the same command retried: one prevented duplicate, not many
+                self.emit(
+                    db,
+                    project,
+                    actor,
+                    "collision",
+                    {
+                        "operation": operation,
+                        "code": error.code,
+                        "key": (key or "")[:128],
+                        **{
+                            k: str(error.extra[k])[:120]
+                            for k in ("holder", "existing_id", "claim_id")
+                            if k in error.extra
+                        },
+                    },
+                )
+        except Exception:  # noqa: BLE001 - statistics never hide the real refusal
+            pass
+
+    def _run_command(
+        self, project_id, token, operation, roles, key, fingerprint, handler, data, resource_id
+    ):
         with self.context(project_id, token, write=True, roles=roles) as (db, project, actor):
             previous = db.get(m.Command, (project_id, actor.id, key))
             if previous is not None:
@@ -554,6 +628,15 @@ class Core(
             )
         if task.requested_assignee_id not in (None, actor.id):
             fail(403, "task_reserved", "This task is addressed to another participant")
+        if task.kind == "question" and task.escalation:
+            fail(409, "question_escalated", "A person decides about this question first")
+        if task.kind == "question" and actor.expert_stopped_at is not None:
+            fail(
+                423,
+                "expert_stopped",
+                "You were stopped as an expert after two unhelpful answers in a row; wait "
+                "(await_work) until a person resumes you",
+            )
         previous_assignee = task.assignee_id
         if task.kind == "artifact_review":
             artifact = self.get(db, m.Artifact, project.id, task.artifact_id)
@@ -611,6 +694,12 @@ class Core(
 
     def complete(self, db, project, actor, data, resource_id):
         task, _ = self.owned_task(db, project, actor, data, resource_id)
+        if task.kind == "question":
+            fail(
+                422,
+                "use_answer_question",
+                "Answer a question with answer_question: it records the attempt for rating",
+            )
         if task.kind == "artifact_review":
             fail(
                 409,
@@ -962,4 +1051,9 @@ class Core(
         from team_sync.attention import attention
 
         with self.context(project_id, token) as (db, project, actor):
-            return attention(db, project, actor, query)
+            seen_at = db.scalar(select(func.clock_timestamp()))
+            found = attention(db, project, actor, query)
+            if not found.get("has_more") and not query.offset and query.since is None:
+                # Everything addressed to you was in front of you: new_for_you restarts at 0.
+                mark_attention_seen(db, actor, seen_at)
+            return found

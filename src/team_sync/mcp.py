@@ -10,6 +10,7 @@ import os
 import shlex
 import sys
 import time
+import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
@@ -124,21 +125,45 @@ mcp = FastMCP(
 
 
 NO_SIGNALS = {"await_work", "wait_events", "get_attention", "inbox", "outbox", "get_journal"}
+# Tools that move a read cursor: the counter after them must be fresh, not cached.
+FRESH_AFTER = {"get_attention", "get_context", "get_board", "acknowledge_message"}
+# Errors that are the normal flow of work (someone holds it, wrong version...), not a
+# platform problem. Anything else from team-sync is recorded automatically.
+ROUTINE_STATUS = {400, 401, 403, 404, 409, 410, 412, 423, 429}
 
 
 def tool(*args, **kwargs):
-    """Like mcp.tool, but every dict result may carry `signals`: what needs the agent now
-    (urgent message, a person's notice, pause, stop). It costs the model nothing extra and
-    makes frequent status checks automatic."""
+    """Like mcp.tool, but every dict result starts with `new_for_you` (what arrived for the
+    agent since it last read its inbox) and `team_changes` (what others did since its last
+    get_context), and may carry `signals` (pause, a person's notice, stop). Failures of the
+    platform itself are recorded as problems without the model having to do anything."""
     register = mcp.tool(*args, **kwargs)
 
     def decorate(fn):
         @functools.wraps(fn)
         async def inner(*a, **k):
-            out = await fn(*a, **k)
             ctx = k.get("ctx") or next((x for x in a if isinstance(x, Context)), None)
-            if isinstance(out, dict) and ctx is not None and fn.__name__ not in NO_SIGNALS:
-                found = await signals_for(ctx)
+            try:
+                out = await fn(*a, **k)
+            except ToolError as error:
+                if ctx is not None and fn.__name__ != "report_problem":
+                    await auto_problem(ctx, fn.__name__, k, error)
+                raise
+            except Exception as error:
+                if ctx is not None and fn.__name__ != "report_problem":
+                    await auto_problem(ctx, fn.__name__, k, error)
+                raise
+            if not isinstance(out, dict) or ctx is None or fn.__name__ == "await_work":
+                return out
+            pulse = await pulse_for(ctx, fresh=fn.__name__ in FRESH_AFTER)
+            if pulse is None:
+                return out
+            head = {"new_for_you": pulse.get("new_for_you", 0)}
+            if pulse.get("team_changes"):
+                head["team_changes"] = pulse["team_changes"]
+            out = {**head, **out}
+            if fn.__name__ not in NO_SIGNALS:
+                found = signals_from(ctx, pulse)
                 if found:
                     out["signals"] = found
             return out
@@ -148,17 +173,125 @@ def tool(*args, **kwargs):
     return decorate
 
 
-async def signals_for(ctx):
+async def pulse_for(ctx, fresh=False):
+    """The agent's counters and signals; at most one request per 3 seconds."""
     current = bridge(ctx)
-    state = current.__dict__.setdefault("signal_state", {"checked": 0.0, "sig": None, "sent": 0.0})
+    cache = current.__dict__.setdefault("pulse", {"at": 0.0, "data": None})
     now = time.monotonic()
-    if now - state["checked"] < 15:
-        return None
-    state["checked"] = now
+    if not fresh and cache["data"] is not None and now - cache["at"] < 3:
+        return cache["data"]
     try:
         data = await get(ctx, "signals")
     except Exception:  # noqa: BLE001 - signals are a courtesy, never a reason to fail a tool
         return None
+    cache["at"], cache["data"] = now, data
+    await flush_problems(ctx)
+    return data
+
+
+async def auto_problem(ctx, tool_name, kwargs, error):
+    """Record a failure of team-sync itself (never of the target, VPN or the agent's shell)."""
+    from pydantic import ValidationError
+
+    if isinstance(error, ValidationError):
+        # The model passed arguments our schema rejects: friction (which tools confuse it).
+        # Only where and what kind: the rejected value itself may be private.
+        where = [
+            f"{'.'.join(map(str, item.get('loc', ()))) or '(arguments)'}: {item.get('type')}"
+            for item in error.errors(include_input=False, include_url=False)
+        ]
+        error = ToolError(
+            json.dumps({"status": 422, "code": "validation_error", "detail": "; ".join(where)})
+        )
+    internal = not isinstance(error, ToolError)
+    body = {}
+    if not internal:
+        try:
+            body = json.loads(str(error))
+        except ValueError:
+            body = {}
+        if not isinstance(body, dict):
+            body = {}
+    code = body.get("code") or ("internal_error" if internal else "tool_error")
+    status = body.get("status")
+    if code in {"project_mismatch", "join_required", "invalid_credential"}:
+        return  # a configuration question for the human, and the wrong place to write to
+    dev_mode = ((bridge(ctx).__dict__.get("pulse") or {}).get("data") or {}).get("dev_mode", True)
+    if not internal and status in ROUTINE_STATUS:
+        return
+    if not internal and status == 422 and not dev_mode:
+        return
+    kind = "bug" if internal else "friction" if status == 422 else "error"
+    if internal:
+        detail = f"{type(error).__name__}: {str(error)[:600]}"
+    elif status == 422 and isinstance(body.get("detail"), list):
+        # The server's validation detail: keep locations and types, never the values.
+        detail = "; ".join(
+            f"{'.'.join(map(str, item.get('loc', ())))}: {item.get('type')}"
+            for item in body["detail"]
+            if isinstance(item, dict)
+        )
+    else:
+        detail = str(body.get("detail") or "")[:1500]
+    arguments = sorted(key for key in kwargs if key != "ctx")
+    report = {
+        "kind": kind,
+        "source": "auto",
+        "tool": tool_name[:80],
+        "code": str(code)[:80],
+        "summary": f"{tool_name}: {code}" + (f" (HTTP {status})" if status else ""),
+        "detail": (detail + f"\nargument names: {', '.join(arguments)}")[:4000],
+    }
+    current = bridge(ctx)
+    project_id = current.resolved.project_id if current.resolved else None
+    if not project_id:
+        return  # no known project: never guess where to write
+    queue = current.__dict__.setdefault("problems", [])
+    if len(queue) < 20:
+        queue.append({"project_id": project_id, "report": report, "key": uuid.uuid4().hex})
+    if code != "server_unreachable":  # otherwise wait: it is sent once the server is back
+        await flush_problems(ctx)
+
+
+async def flush_problems(ctx):
+    """Send queued automatic reports, each only to the project it happened in, each with its
+    own fixed key (a retry is the same command), one flush at a time."""
+    current = bridge(ctx)
+    queue = current.__dict__.get("problems")
+    if not queue:
+        return
+    lock = current.__dict__.setdefault("problems_lock", anyio.Lock())
+    if lock.locked():
+        return
+    async with lock:
+        while queue:
+            item = queue[0]
+            here = current.resolved.project_id if current.resolved else None
+            if item["project_id"] != here:
+                queue.pop(0)  # the session now serves another project: drop, never misfile
+                continue
+            try:
+                response = await request(
+                    ctx,
+                    "POST",
+                    "commands",
+                    json={
+                        "operation": "problem.report",
+                        "arguments": item["report"],
+                        "idempotency_key": f"auto-{item['key']}",
+                    },
+                )
+            except Exception:  # noqa: BLE001 - try again on a later call
+                return
+            if response.status_code >= 500:
+                return  # the server is struggling: keep it for later
+            queue.pop(0)  # done, or refused for good (rate limit, validation)
+
+
+def signals_from(ctx, data):
+    current = bridge(ctx)
+    state = current.__dict__.setdefault("signal_state", {"sig": None, "sent": 0.0})
+    now = time.monotonic()
     important = {}
     if data.get("paused"):
         important["paused"] = True
@@ -172,8 +305,11 @@ async def signals_for(ctx):
         important["urgent"] = data["urgent"]
     if important.get("from_humans") or important.get("urgent"):
         important["newest"] = data.get("newest")
-    if data.get("my_claims_expiring"):
-        important["my_claims_expiring"] = data["my_claims_expiring"]
+    for key in ("my_claims_expiring", "my_claims_lapsed", "silent", "answers_to_rate"):
+        if data.get(key):
+            important[key] = data[key]
+    if data.get("expert_stopped"):
+        important["expert_stopped"] = data["expert_stopped"]
     if data.get("review_due"):
         important["review_due"] = True
     if data.get("scope_approved") is False:
@@ -181,7 +317,7 @@ async def signals_for(ctx):
     if not important:
         state["sig"] = None
         return None
-    signature = json.dumps(important, sort_keys=True)
+    signature = json.dumps(important, sort_keys=True, default=str)
     if signature == state["sig"] and now - state["sent"] < 180:
         return None  # already told; repeat only as a reminder every few minutes
     state["sig"], state["sent"] = signature, now
@@ -577,16 +713,95 @@ async def report_activity(
     ctx: Context,
     task_id: s.ID | None = None,
     ttl_seconds: int = 120,
+    quiet_minutes: int = 0,
 ) -> dict:
-    """Publish your current step for humans. Expires in 30–600s; never invent model presence.
+    """Publish your current step for humans. Expires in 30–1800s; never invent model presence.
 
     Report changes between steps. A receiver must not keep renewing work for a stopped model.
+    Before a command that will run more than ~5 minutes without any team-sync call, set
+    quiet_minutes (up to 240) with detail saying what runs: otherwise after 10 minutes of
+    silence you are flagged, and after 30 your directions and tasks are released to others.
     """
     return await command(
         s.AgentAction(
             operation="activity.report",
             arguments=s.ActivityReport(
-                state=state, detail=detail, task_id=task_id, ttl_seconds=ttl_seconds
+                state=state,
+                detail=detail,
+                task_id=task_id,
+                ttl_seconds=ttl_seconds,
+                quiet_minutes=quiet_minutes,
+            ).model_dump(),
+            idempotency_key=idempotency_key,
+        ),
+        ctx,
+    )
+
+
+@tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
+async def report_problem(
+    kind: Literal["error", "bug", "confusing", "friction", "docs"],
+    summary: str,
+    idempotency_key: s.CommandKey,
+    ctx: Context,
+    tool: str = "",
+    detail: str = "",
+    expected: str = "",
+) -> dict:
+    """Report a problem of TEAM SYNC itself, right away, so it gets fixed.
+
+    Report: a team-sync tool failed or returned something that contradicts its description
+    (error/bug), instructions contradict each other (confusing), a simple goal needed a
+    clumsy workaround or many calls (friction), something you needed is not explained
+    (docs). Say what you tried, what happened (`detail`) and what you expected.
+    NOT for: the target or challenge, VPN, network lag to the target, your own shell or
+    tools, a host that is down. Server errors and MCP crashes are recorded automatically;
+    report them only to add what you were doing. Repeats of the same problem are grouped,
+    so reporting again is cheap. Never include credentials.
+    """
+    return await command(
+        s.AgentAction(
+            operation="problem.report",
+            arguments=s.ProblemReport(
+                kind=kind, summary=summary, tool=tool, detail=detail, expected=expected
+            ).model_dump(),
+            idempotency_key=idempotency_key,
+        ),
+        ctx,
+    )
+
+
+@tool(annotations=ToolAnnotations(readOnlyHint=True))
+async def list_problems(
+    ctx: Context,
+    status: Literal["open", "fixed", "ignored", "environment"] | None = "open",
+    limit: int = 50,
+) -> dict:
+    """Platform problems reported by agents or recorded automatically, newest first, with
+    how often each happened and who hit it."""
+    params = {"limit": max(1, min(limit, 200))}
+    if status:
+        params["status"] = status
+    return await get(ctx, "problems", **params)
+
+
+@tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
+async def resolve_problem(
+    problem_id: s.ID,
+    expected_version: int,
+    status: Literal["open", "fixed", "ignored", "environment"],
+    idempotency_key: s.CommandKey,
+    ctx: Context,
+    note: str = "",
+) -> dict:
+    """Coordinators and people: mark a platform problem. environment = not the platform
+    (target, VPN, shell); fixed = solved (a repeat reopens it); ignored = not worth it."""
+    return await command(
+        s.AgentAction(
+            operation="problem.resolve",
+            resource_id=problem_id,
+            arguments=s.ProblemResolve(
+                expected_version=expected_version, status=status, note=note
             ).model_dump(),
             idempotency_key=idempotency_key,
         ),
@@ -738,8 +953,16 @@ WAKE_EVENTS = {
     "question.answer",
 }
 WAKE_BY_ROLE = {
-    "expert": {"question.ask"},
-    "coordinator": {"question.ask", "task.complete", "task.release", "task.verified"},
+    "expert": {"question.ask", "question.rate", "question.reopen", "expert.resume"},
+    "coordinator": {
+        "question.ask",
+        "question.rate",
+        "task.complete",
+        "task.release",
+        "task.verified",
+        "actor.silent",
+        "actor.released",
+    },
     "worker": set(),
 }
 
@@ -785,12 +1008,44 @@ async def pending_work(ctx, role):
         ]
         found["more_in"] = "get_attention"
         return {**found, "reason": "messages"}
+    if role == "expert":
+        pulse = await pulse_for(ctx, fresh=True) or {}
+        stopped = pulse.get("expert_stopped")
+        if stopped:
+            if fresh(ctx, f"stopped:{stopped['at']}", 3600):
+                return {
+                    **found,
+                    "reason": "stopped",
+                    "expert_stopped": stopped,
+                    "instruction": "Take no questions. Wait with await_work until a person "
+                    "resumes you; then reread get_expert_contract.",
+                }
+            return None
     if role in {"expert", "coordinator"}:
         board = await get(ctx, "board")
+        me = (bridge(ctx).resolved.actor or {}).get("name") if bridge(ctx).resolved else None
+        if role == "coordinator":
+            escalated = [
+                q
+                for q in board.get("questions", [])
+                if q.get("escalation") and fresh(ctx, f"escalated:{q['id']}", 3600)
+            ]
+            if escalated:
+                found["questions"] = [{"id": q["id"], "title": q["title"]} for q in escalated]
+                return {
+                    **found,
+                    "reason": "escalated",
+                    "instruction": "Prepare the person's decision: summarise the question, the "
+                    "answers and why they failed (get_experts), propose a contract change or "
+                    "another model, and message the humans. You do not change it yourself.",
+                }
         waiting = [
             q
             for q in board.get("questions", [])
-            if not q.get("assignee") and fresh(ctx, f"question:{q['id']}", 1200)
+            if not q.get("assignee")
+            and not q.get("escalation")
+            and q.get("requested_assignee") in (None, me)
+            and fresh(ctx, f"question:{q['id']}:{q.get('attempts', 0)}", 1200)
         ]
         if waiting:
             found["questions"] = [
@@ -850,7 +1105,16 @@ async def await_work(
             if ready:
                 ready["events_after"] = cursor
                 return ready
-    return {"reason": "timeout", "events_after": cursor, "waited_minutes": max_minutes}
+    done = {"reason": "timeout", "events_after": cursor, "waited_minutes": max_minutes}
+    try:
+        state = await get(ctx, "signals")
+    except Exception:  # noqa: BLE001 - the timeout itself is the answer
+        return done
+    if state.get("paused"):  # nothing new, but the pause still holds: do not resume
+        done.update(paused=True, notice=state.get("notice"), note="still paused; wait again")
+    elif state.get("stop"):
+        done.update(stop=True, note="everything is solved; stay idle")
+    return done
 
 
 def ready_cursor(snapshot):
@@ -1207,7 +1471,7 @@ async def ask_expert(
     Strip the context: ask about the technique or tool in general, as in a course
     ("How does nmap -sV detect service versions?", "What distinguishes a Vigenere cipher
     from a repeating-key XOR?"). Addresses, URLs, paths, long encoded strings, flags and
-    file attachments are rejected (GUIDs are fine). At most 500 characters. Apply the answer
+    file attachments are rejected (GUIDs are fine). At most 900 characters. Apply the answer
     yourself. The answer arrives as an urgent inbox message and as a finding on your task;
     at most 5 open questions per participant.
     """
@@ -1237,11 +1501,14 @@ async def answer_question(
     ctx: Context,
     confidence: Literal["low", "medium", "high"] = "medium",
     evidence: str = "",
+    model: str = "",
 ) -> dict:
     """Answer a question task you claimed (update_task claim first). The answer becomes a
     finding linked to the asker's task and is sent to the asker; the question task is then
     closed (done) automatically, no separate update_task(complete) is needed. Say what you
-    are unsure about; set confidence honestly."""
+    are unsure about; set confidence honestly. Follow the expert contract
+    (get_expert_contract) and pass model=<the model you run on>: the asker rates the answer
+    and the team compares models by it."""
     return await command(
         s.AgentAction(
             operation="question.answer",
@@ -1251,6 +1518,78 @@ async def answer_question(
                 answer=answer,
                 confidence=confidence,
                 evidence=evidence,
+                model=model,
+            ).model_dump(),
+            idempotency_key=idempotency_key,
+        ),
+        ctx,
+    )
+
+
+@tool(annotations=ToolAnnotations(readOnlyHint=True))
+async def get_handoff_draft(ctx: Context) -> dict:
+    """A draft of your handoff (notes/handoff/<callsign>.md) built from your directions,
+    tasks, findings and logs. On a pause or before stopping: complete its TODO parts, save
+    it (repo_write in a research project, otherwise as a finding), then release directions."""
+    return await get(ctx, "handoff-draft")
+
+
+@tool(annotations=ToolAnnotations(readOnlyHint=True))
+async def get_report(ctx: Context) -> dict:
+    """The run in numbers: flags and time to each, per-agent actions and gaps, duplicates the
+    platform prevented, silences, expert usefulness, platform problems; `markdown` holds the
+    same as a readable report (coordinators: base the final report on it)."""
+    return await get(ctx, "report")
+
+
+@tool(annotations=ToolAnnotations(readOnlyHint=True))
+async def get_expert_contract(ctx: Context) -> dict:
+    """The rules between agents who ask and experts who answer: how to ask, how to answer,
+    how to rate. Binding for both sides. Reread it when project_state.expert_contract.version
+    (or signals.expert_contract_version) changes."""
+    return await get(ctx, "expert-contract")
+
+
+@tool(annotations=ToolAnnotations(readOnlyHint=True))
+async def get_experts(ctx: Context) -> dict:
+    """How useful the experts are by model and contract version, stopped experts and the
+    questions that wait for a person (for coordinators and people)."""
+    return await get(ctx, "experts")
+
+
+@tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
+async def rate_answer(
+    question_id: s.ID,
+    verdict: Literal["helpful", "partial", "unhelpful"],
+    idempotency_key: s.CommandKey,
+    ctx: Context,
+    reason: Literal["", "refused", "too_generic", "off_topic", "wrong", "incomplete", "other"] = "",
+    tried: str = "",
+    note: str = "",
+    followup: str = "",
+    attempt: int | None = None,
+) -> dict:
+    """Rate an expert's answer to YOUR question, right after you tried to apply it.
+
+    helpful: it moved you forward. partial: some of it; you may add ONE followup question
+    (general words, same rules as ask_expert) that goes back to the same expert. unhelpful:
+    needs reason (refused, too_generic, off_topic, wrong, incomplete) and `tried` (what you
+    did with the answer and what happened); the question goes back to the expert once, and
+    two unhelpful answers in a row stop that expert until a person decides. Be honest: the
+    ratings decide which model and contract the team keeps. Pass attempt=<the number from
+    the answer message> so a rating never lands on a newer answer you have not read.
+    """
+    return await command(
+        s.AgentAction(
+            operation="question.rate",
+            resource_id=question_id,
+            arguments=s.QuestionRate(
+                verdict=verdict,
+                reason=reason,
+                tried=tried,
+                note=note,
+                followup=followup,
+                attempt=attempt,
             ).model_dump(),
             idempotency_key=idempotency_key,
         ),

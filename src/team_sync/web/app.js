@@ -58,6 +58,16 @@ const sections = {
     "Репозиторій: розвідка, гіпотези, перевірки, знахідки, інструменти",
   ],
   questions: ["Питання", "bot", "Питання до експертів і відповіді"],
+  report: [
+    "Звіт",
+    "clock",
+    "Що сталося в проєкті в цифрах: флаги, дублі, мовчання, експерт",
+  ],
+  problems: [
+    "Проблеми",
+    "bot",
+    "Помилки й незручності платформи: від агентів і записані автоматично",
+  ],
   prompts: [
     "Промпти",
     "copy",
@@ -775,7 +785,9 @@ async function liveUpdates(api) {
           if (entity === "message") changes.add("outbox");
           if (["repo", "claim", "scope"].includes(entity))
             research.stale = true;
-          if (["notice", "scope", "message"].includes(entity)) signals.at = 0;
+          if (["notice", "scope", "message", "actor"].includes(entity))
+            signals.at = 0;
+          if (entity === "problem") problems.stale = true;
           if (event.type.startsWith("artifact.review.")) changes.add("tasks");
           if (event.type === "flag.verify") changes.add("verifications");
           if (/^task\.(join|leave|join_many)$/.test(event.type))
@@ -1345,6 +1357,8 @@ function renderPage() {
     actors: actorList,
     connections: connectionCenter,
     questions: questionsPage,
+    problems: problemsPage,
+    report: reportPage,
     research: researchPage,
     prompts: promptsPage,
   }[state.page];
@@ -4034,10 +4048,17 @@ function actorList() {
           actor.kind === "agent" ? "Агент" : "Людина",
           roles[actor.role],
         ),
+        livenessLine(actor),
+        actor.kind === "human" && deviceLine(actor),
         actor.notes && el("p", { class: "line-clamp" }, actor.notes),
         recordTools("actors", actor),
         actor.id === state.actor.id &&
           button("Оновити поточний крок", () => editActivity(actor), {
+            tone: "ghost small",
+          }),
+        actor.id === state.actor.id &&
+          actor.kind === "human" &&
+          button("Мій пристрій", () => editDevice(actor), {
             tone: "ghost small",
           }),
         actor.capabilities.length > 0 &&
@@ -5596,9 +5617,31 @@ function questionLine(question) {
         done ? "green" : question.status === "running" ? "blue" : "amber",
       ),
       question.priority === "urgent" && badge("терміново", "red"),
+      question.escalation === "human" && badge("Чекає рішення людини", "red"),
+      question.rating &&
+        badge(ratingNames[question.rating], ratingTones[question.rating]),
+      question.attempts > 1 && badge(`спроба ${question.attempts}`, "blue"),
       ...(question.tags || []).map((tag) => badge(skillNames[tag] || tag)),
     ),
     el("strong", {}, ref("question", question.id, question.title)),
+    done &&
+      !question.rating &&
+      question.created_by_id === state.actor.id &&
+      question.assignee_id !== state.actor.id &&
+      el(
+        "div",
+        { class: "inline-actions" },
+        el("small", { class: "muted" }, "Оцініть відповідь: "),
+        button("Корисно", () => rateQuestion(question, "helpful"), {
+          tone: "ghost small",
+        }),
+        button("Частково", () => rateQuestion(question, "partial"), {
+          tone: "ghost small",
+        }),
+        button("Не допомогло", () => rateQuestion(question, "unhelpful"), {
+          tone: "ghost small",
+        }),
+      ),
     metadata(
       el("span", {}, "питає ", actorRef(question.created_by_id)),
       question.parent_id && taskRef(question.parent_id),
@@ -5751,8 +5794,10 @@ function askQuestion(task) {
 }
 
 function questionsPage() {
+  forProject(experts);
+  if (experts.stale && !experts.loading) loadExperts();
   const open = (state.data.questions || []).filter(
-    (item) => item.status !== "done",
+    (item) => item.status !== "done" && item.escalation !== "human",
   );
   const answered = (state.data.questions || [])
     .filter((item) => item.status === "done")
@@ -5764,6 +5809,7 @@ function questionsPage() {
   return el(
     "div",
     { class: "page-stack" },
+    ...expertPanels(),
     panel(
       `Питання до експертів (${open.length})`,
       open.length
@@ -6050,6 +6096,7 @@ function projectBanner() {
         { class: "project-banner danger" },
         el("strong", {}, "ПАУЗА"),
         el("span", {}, data.notice?.text || "Роботу призупинено"),
+        readersLine(data.notice?.readers),
         mayDecide &&
           button("Зняти паузу", () => clearNotice(), { tone: "primary small" }),
       ),
@@ -6061,6 +6108,7 @@ function projectBanner() {
         { class: "project-banner info" },
         el("strong", {}, "Повідомлення всім"),
         el("span", {}, data.notice.text),
+        readersLine(data.notice.readers),
         mayDecide &&
           button("Зняти", () => clearNotice(), { tone: "secondary small" }),
       ),
@@ -6083,6 +6131,17 @@ function projectBanner() {
       ),
     );
   return rows.length ? el("div", { class: "project-banners" }, rows) : null;
+}
+
+function readersLine(readers) {
+  if (!readers) return null;
+  const parts = [
+    `прочитали ${readers.read.length} з ${readers.read.length + readers.unread.length}`,
+  ];
+  if (readers.unread.length) parts.push(`ще ні: ${readers.unread.join(", ")}`);
+  if (readers.still_holding?.length)
+    parts.push(`тримають напрямки: ${readers.still_holding.join(", ")}`);
+  return el("small", { class: "banner-readers" }, parts.join(" · "));
 }
 
 function decideScope(approve) {
@@ -6524,4 +6583,681 @@ function promptsPage() {
     if (state.page === "prompts") render(promptCache);
   });
   return box;
+}
+
+// ----- liveness and devices -------------------------------------------------------------
+
+function minutesAgo(value) {
+  return Math.max(
+    0,
+    Math.floor((Date.now() - new Date(value).getTime()) / 60000),
+  );
+}
+
+function livenessLine(actor) {
+  if (actor.kind !== "agent" || !actor.last_seen_at) return null;
+  if (actor.silence_stage >= 2)
+    return el(
+      "div",
+      { class: "liveness" },
+      badge("Мовчить: роботу звільнено", "red"),
+      el(
+        "small",
+        { class: "muted" },
+        ` останній запит ${minutesAgo(actor.last_seen_at)} хв тому`,
+      ),
+    );
+  if (actor.silence_stage === 1)
+    return el(
+      "div",
+      { class: "liveness" },
+      badge("Мовчить", "amber"),
+      el(
+        "small",
+        { class: "muted" },
+        ` останній запит ${minutesAgo(actor.last_seen_at)} хв тому`,
+      ),
+    );
+  if (actor.quiet_until && new Date(actor.quiet_until) > new Date())
+    return el(
+      "div",
+      { class: "liveness" },
+      badge(`Тихо до ${date(actor.quiet_until)}`, "blue"),
+      actor.quiet_reason &&
+        el("small", { class: "muted" }, ` ${actor.quiet_reason}`),
+    );
+  const ago = minutesAgo(actor.last_seen_at);
+  return el(
+    "small",
+    { class: "muted liveness" },
+    ago < 1 ? "на зв'язку" : `останній запит ${ago} хв тому`,
+  );
+}
+
+function deviceLine(actor) {
+  const d = actor.device;
+  if (!d) return null;
+  const parts = [
+    d.cpu,
+    d.cores && `${d.cores} ядер`,
+    d.memory_gb && `${Math.round(d.memory_gb)} ГБ пам'яті`,
+    d.gpu &&
+      `${d.gpu}${d.gpu_memory_gb ? ` (${Math.round(d.gpu_memory_gb)} ГБ)` : ""}`,
+    d.disk_free_gb && `${Math.round(d.disk_free_gb)} ГБ вільно`,
+    d.bandwidth_mbps
+      ? `${d.bandwidth_mbps} Мбіт/с`
+      : "швидкість інтернету не вказано",
+  ].filter(Boolean);
+  return el("small", { class: "muted device-line" }, parts.join(" · "));
+}
+
+function editDevice(actor) {
+  const d = actor.device || {};
+  openForm(
+    "Мій пристрій",
+    [
+      field("bandwidth_mbps", "Швидкість завантаження, Мбіт/с", {
+        type: "number",
+        min: 0,
+        value: d.bandwidth_mbps || "",
+      }),
+      field("gpu", "Відеокарта (якщо connect не визначив)", {
+        value: d.gpu || "",
+      }),
+      field("note", "Примітка (наприклад «ноутбук, вночі вимкнений»)", {
+        value: d.note || "",
+        maxlength: 300,
+      }),
+    ],
+    "Зберегти",
+    async (values) => {
+      await state.api.command("device.update", {
+        bandwidth_mbps: Number(values.bandwidth_mbps) || 0,
+        gpu: values.gpu || "",
+        note: values.note || "",
+      });
+      await refresh(["actors"]);
+      notify(
+        "Збережено: координатор розподілятиме роботу з урахуванням пристрою",
+      );
+    },
+    {
+      hint: "Процесор, пам'ять, відеокарту й диск записує команда connect на цьому пристрої. Один пристрій — один акаунт людини (наприклад Vo1ic і Vo1icPC).",
+    },
+  );
+}
+
+// ----- platform problems ------------------------------------------------------------------
+
+const problems = { data: null, stale: true, loading: false, status: "open" };
+const problemKinds = {
+  error: "Помилка",
+  bug: "Баг",
+  confusing: "Суперечність",
+  friction: "Незручність",
+  docs: "Бракує пояснення",
+};
+const problemStates = {
+  open: "Відкриті",
+  fixed: "Виправлені",
+  environment: "Середовище",
+  ignored: "Відкладені",
+};
+
+async function loadProblems() {
+  if (problems.loading) return;
+  problems.loading = true;
+  const api = state.api;
+  try {
+    const data = await api.get(`problems?status=${problems.status}&limit=300`);
+    if (api === state.api) problems.data = data;
+  } catch (error) {
+    if (api === state.api) notify(error.message, true);
+  } finally {
+    problems.loading = false;
+    // A load for a project the tab already left must not mark the new one as loaded.
+    problems.stale = api !== state.api;
+    if (state.page === "problems") renderPage();
+  }
+}
+
+async function resolveProblem(item, status) {
+  await guarded(async () => {
+    await state.api.command(
+      "problem.resolve",
+      { expected_version: item.version, status },
+      item.id,
+    );
+    problems.stale = true;
+    renderPage();
+  }, "Збережено");
+}
+
+// Page caches belong to one project: another project in the same tab starts empty.
+function forProject(cache) {
+  const id = state.api?.projectId;
+  if (cache.project === id) return;
+  Object.assign(cache, { project: id, data: null, stale: true });
+  if ("contract" in cache) cache.contract = null;
+}
+
+function problemsPage() {
+  forProject(problems);
+  if (problems.stale && !problems.loading) loadProblems();
+  const data = problems.data;
+  const lead = canVerify();
+  const tabs = el(
+    "div",
+    { class: "inline-actions" },
+    Object.entries(problemStates).map(([key, label]) =>
+      button(
+        `${label}${data?.totals?.[key] ? ` (${data.totals[key]})` : ""}`,
+        () => {
+          problems.status = key;
+          problems.stale = true;
+          renderPage();
+        },
+        { tone: key === problems.status ? "primary small" : "ghost small" },
+      ),
+    ),
+  );
+  const items = (data?.items || []).filter(
+    (item) =>
+      !state.query ||
+      JSON.stringify(item).toLocaleLowerCase("uk").includes(state.query),
+  );
+  return el(
+    "div",
+    { class: "page-stack" },
+    panel(
+      "Проблеми платформи",
+      el(
+        "div",
+        { class: "page-stack" },
+        el(
+          "p",
+          { class: "muted" },
+          "Агенти повідомляють про збої й незручності Team Sync (report_problem), помилки сервера й MCP записуються самі. Однакові проблеми групуються. Мережа до цілі й VPN сюди не потрапляють.",
+        ),
+        tabs,
+        !data
+          ? el("p", { class: "muted" }, "Завантаження…")
+          : items.length === 0
+            ? el("p", { class: "muted" }, "Тут порожньо.")
+            : el(
+                "div",
+                { class: "task-list" },
+                items.map((item) =>
+                  el(
+                    "article",
+                    { class: "repo-row problem-row" },
+                    el(
+                      "div",
+                      { class: "inline-actions" },
+                      badge(
+                        problemKinds[item.kind] || item.kind,
+                        item.kind === "error" || item.kind === "bug"
+                          ? "red"
+                          : "amber",
+                      ),
+                      item.source === "auto" && badge("автоматично"),
+                      item.count > 1 && badge(`×${item.count}`, "blue"),
+                      el("strong", {}, item.summary),
+                    ),
+                    metadata(
+                      item.tool && `інструмент: ${item.tool}`,
+                      item.code && `код: ${item.code}`,
+                      `останній раз ${date(item.last_at)}`,
+                      item.reporters?.length &&
+                        `хто: ${item.reporters.join(", ")}`,
+                    ),
+                    item.detail &&
+                      el("pre", { class: "problem-detail" }, item.detail),
+                    item.expected &&
+                      el(
+                        "p",
+                        {},
+                        el("small", { class: "muted" }, "Очікував: "),
+                        item.expected,
+                      ),
+                    item.note && el("p", { class: "muted" }, item.note),
+                    lead &&
+                      el(
+                        "div",
+                        { class: "inline-actions" },
+                        Object.entries({
+                          fixed: "Виправлено",
+                          environment: "Це середовище",
+                          ignored: "Відкласти",
+                          open: "Відкрити знову",
+                        })
+                          .filter(([key]) => key !== item.status)
+                          .map(([key, label]) =>
+                            button(label, () => resolveProblem(item, key), {
+                              tone: "ghost small",
+                            }),
+                          ),
+                      ),
+                  ),
+                ),
+              ),
+      ),
+    ),
+  );
+}
+
+// ----- experts: contract, ratings, escalations, statistics ------------------------------
+
+const experts = { data: null, contract: null, stale: true, loading: false };
+const ratingNames = {
+  helpful: "Корисно",
+  partial: "Частково",
+  unhelpful: "Не допомогло",
+};
+const ratingTones = { helpful: "green", partial: "amber", unhelpful: "red" };
+const reasonNames = {
+  refused: "відмовився відповідати",
+  too_generic: "надто загально",
+  off_topic: "не про те",
+  wrong: "неправильно",
+  incomplete: "неповно",
+  other: "інше",
+};
+
+async function loadExperts() {
+  if (experts.loading) return;
+  experts.loading = true;
+  const api = state.api;
+  try {
+    const [data, contract] = await Promise.all([
+      api.get("experts"),
+      api.get("expert-contract"),
+    ]);
+    if (api === state.api) Object.assign(experts, { data, contract });
+  } catch (error) {
+    if (api === state.api) notify(error.message, true);
+  } finally {
+    experts.loading = false;
+    // A load for a project the tab already left must not mark the new one as loaded.
+    experts.stale = api !== state.api;
+    if (state.page === "questions") renderPage();
+  }
+}
+
+function expertsChanged() {
+  experts.stale = true;
+  refresh(["tasks"]).then(() => renderPage());
+}
+
+function rateQuestion(question, verdict) {
+  const fields =
+    verdict === "unhelpful"
+      ? [
+          field("reason", "Чому не допомогло", {
+            type: "select",
+            options: Object.entries(reasonNames),
+            required: true,
+          }),
+          field("tried", "Що ви зробили з відповіддю і що вийшло", {
+            type: "textarea",
+            required: true,
+            minlength: 10,
+            maxlength: 1000,
+          }),
+          field("followup", "Уточнення для того ж експерта (необов'язково)", {
+            type: "textarea",
+            maxlength: 900,
+          }),
+        ]
+      : verdict === "partial"
+        ? [
+            field(
+              "followup",
+              "Одне уточнення для того ж експерта (необов'язково)",
+              {
+                type: "textarea",
+                maxlength: 900,
+              },
+            ),
+          ]
+        : [field("note", "Примітка (необов'язково)", { maxlength: 1000 })];
+  openForm(
+    `Оцінка: ${ratingNames[verdict]}`,
+    fields,
+    "Зберегти",
+    async (values) => {
+      await state.api.command(
+        "question.rate",
+        { verdict, attempt: question.attempts, ...values },
+        question.id,
+      );
+      expertsChanged();
+      notify("Оцінку збережено");
+    },
+  );
+}
+
+function editContract() {
+  const current = experts.contract;
+  openForm(
+    `Контракт експерта (версія ${current.version})`,
+    [
+      field("text", "Правила для тих, хто питає, і для експертів (markdown)", {
+        type: "textarea",
+        value: current.text,
+        rows: 22,
+        maxlength: 20000,
+      }),
+    ],
+    "Зберегти нову версію",
+    async (values) => {
+      await state.api.command("contract.update", {
+        expected_version: current.version,
+        text: values.text,
+      });
+      expertsChanged();
+      notify(
+        "Нова версія контракту: експерти отримали повідомлення перечитати його",
+      );
+    },
+    { hint: "Порожній текст повертає вбудований контракт за замовчуванням." },
+  );
+}
+
+async function expertCommand(operation, args, id, success) {
+  await guarded(async () => {
+    await state.api.command(operation, args, id);
+    expertsChanged();
+  }, success);
+}
+
+async function calibrate() {
+  const questions = experts.data?.calibration || [];
+  await guarded(async () => {
+    for (const question of questions)
+      await state.api.command("question.ask", { question, calibration: true });
+    expertsChanged();
+  }, `Надіслано ${questions.length} еталонні питання: оцініть відповіді, щоб перевірити модель експерта`);
+}
+
+function expertPanels() {
+  const data = experts.data;
+  if (!data) return [];
+  const lead = canVerify() && state.actor.kind === "human";
+  const panels = [];
+  if (data.stopped.length)
+    panels.push(
+      panel(
+        "Зупинені експерти",
+        el(
+          "div",
+          { class: "task-list" },
+          data.stopped.map((item) =>
+            el(
+              "article",
+              { class: "repo-row" },
+              el(
+                "div",
+                { class: "inline-actions" },
+                badge("Зупинено", "red"),
+                el("strong", {}, item.name),
+              ),
+              el("p", { class: "muted" }, item.reason),
+              el(
+                "small",
+                { class: "muted" },
+                "Що змінити: модель експерта (перезапустіть сесію з іншою моделлю) або контракт нижче.",
+              ),
+              lead &&
+                button(
+                  "Відновити експерта",
+                  () =>
+                    expertCommand(
+                      "expert.resume",
+                      {},
+                      item.id,
+                      "Експерта відновлено",
+                    ),
+                  { tone: "primary small" },
+                ),
+            ),
+          ),
+        ),
+      ),
+    );
+  if (data.escalated.length)
+    panels.push(
+      panel(
+        `Питання, що чекають вашого рішення (${data.escalated.length})`,
+        el(
+          "div",
+          { class: "task-list" },
+          data.escalated.map((item) =>
+            el(
+              "article",
+              { class: "repo-row" },
+              el("strong", {}, item.title),
+              metadata(item.asker && `питає ${item.asker}`),
+              item.ratings.map((rating) =>
+                el(
+                  "p",
+                  {},
+                  badge(
+                    ratingNames[rating.verdict],
+                    ratingTones[rating.verdict],
+                  ),
+                  ` спроба ${rating.attempt}, ${rating.expert}${rating.model ? ` (${rating.model})` : ""}: `,
+                  reasonNames[rating.reason] || "",
+                  rating.tried &&
+                    el("small", { class: "muted" }, ` · ${rating.tried}`),
+                ),
+              ),
+              item.result &&
+                el(
+                  "details",
+                  {},
+                  el("summary", {}, "Остання відповідь"),
+                  markdown(item.result),
+                ),
+              lead &&
+                el(
+                  "div",
+                  { class: "inline-actions" },
+                  button(
+                    "Повернути експертам",
+                    () =>
+                      expertCommand(
+                        "question.reopen",
+                        {},
+                        item.id,
+                        "Питання знову чекає експерта",
+                      ),
+                    { tone: "primary small" },
+                  ),
+                  button(
+                    "Закрити",
+                    () =>
+                      expertCommand(
+                        "question.close",
+                        { note: "закрито людиною" },
+                        item.id,
+                        "Закрито",
+                      ),
+                    { tone: "ghost small" },
+                  ),
+                ),
+            ),
+          ),
+        ),
+      ),
+    );
+  const stats = data.stats;
+  panels.push(
+    panel(
+      "Наскільки корисні експерти",
+      el(
+        "div",
+        { class: "page-stack" },
+        stats.length
+          ? el(
+              "table",
+              { class: "data-table" },
+              el(
+                "thead",
+                {},
+                el(
+                  "tr",
+                  {},
+                  [
+                    "Модель",
+                    "Контракт",
+                    "Відповідей",
+                    "Корисно",
+                    "Частково",
+                    "Не допомогло",
+                    "Корисність",
+                    "Причини",
+                  ].map((title) => el("th", {}, title)),
+                ),
+              ),
+              el(
+                "tbody",
+                {},
+                stats.map((row) =>
+                  el(
+                    "tr",
+                    {},
+                    el("td", {}, row.model),
+                    el("td", {}, `v${row.contract_version}`),
+                    el("td", {}, String(row.answers)),
+                    el("td", {}, String(row.helpful)),
+                    el("td", {}, String(row.partial)),
+                    el("td", {}, String(row.unhelpful)),
+                    el("td", {}, `${Math.round(row.useful_share * 100)}%`),
+                    el(
+                      "td",
+                      {},
+                      Object.entries(row.reasons)
+                        .map(
+                          ([key, count]) =>
+                            `${reasonNames[key] || key} ×${count}`,
+                        )
+                        .join(", "),
+                    ),
+                  ),
+                ),
+              ),
+            )
+          : el(
+              "p",
+              { class: "muted" },
+              "Ще немає оцінених відповідей. Агенти оцінюють кожну відповідь (rate_answer).",
+            ),
+        data.unrated > 0 &&
+          el(
+            "small",
+            { class: "muted" },
+            `Без оцінки: ${data.unrated} відповідей.`,
+          ),
+        lead &&
+          el(
+            "div",
+            { class: "inline-actions" },
+            button("Калібрування експерта", () => calibrate(), {
+              tone: "secondary small",
+            }),
+            el(
+              "small",
+              { class: "muted" },
+              "3 еталонні питання з типових категорій CTF: модель, що відмовляє на них, не допоможе в роботі.",
+            ),
+          ),
+      ),
+    ),
+  );
+  const contract = experts.contract;
+  if (contract)
+    panels.push(
+      panel(
+        `Контракт експерта · версія ${contract.version}${contract.default ? " (вбудований)" : ""}`,
+        el(
+          "div",
+          { class: "page-stack" },
+          el(
+            "details",
+            {},
+            el("summary", {}, "Показати текст"),
+            markdown(contract.text),
+          ),
+          lead &&
+            button("Змінити контракт", () => editContract(), {
+              tone: "secondary small",
+            }),
+        ),
+      ),
+    );
+  return panels;
+}
+
+// ----- run report -------------------------------------------------------------------------
+
+const runReport = { data: null, loading: false, stale: true };
+
+async function loadReport() {
+  if (runReport.loading) return;
+  runReport.loading = true;
+  const api = state.api;
+  try {
+    const data = await api.get("report");
+    if (api === state.api) runReport.data = data;
+  } catch (error) {
+    if (api === state.api) notify(error.message, true);
+  } finally {
+    runReport.loading = false;
+    // A load for a project the tab already left must not mark the new one as loaded.
+    runReport.stale = api !== state.api;
+    if (state.page === "report") renderPage();
+  }
+}
+
+function reportPage() {
+  forProject(runReport);
+  if (runReport.stale && !runReport.loading) loadReport();
+  const data = runReport.data;
+  return el(
+    "div",
+    { class: "page-stack" },
+    panel(
+      "Звіт проєкту",
+      el(
+        "div",
+        { class: "page-stack" },
+        el(
+          "div",
+          { class: "inline-actions" },
+          button(
+            "Оновити",
+            () => {
+              runReport.stale = true;
+              renderPage();
+            },
+            { tone: "ghost small" },
+          ),
+          data &&
+            button(
+              "Завантажити .md",
+              () =>
+                saveBlob(
+                  new Blob([data.markdown], { type: "text/markdown" }),
+                  `report-${(data.project || "project").replace(/[^\p{L}\p{N}]+/gu, "-")}.md`,
+                ),
+              { tone: "ghost small" },
+            ),
+        ),
+        data
+          ? markdown(data.markdown)
+          : el("p", { class: "muted" }, "Завантаження…"),
+      ),
+    ),
+  );
 }

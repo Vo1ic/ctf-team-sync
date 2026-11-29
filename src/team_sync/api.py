@@ -3,6 +3,7 @@ import base64
 import contextlib
 import hashlib
 import json
+import logging
 import os
 import re
 import tempfile
@@ -89,6 +90,16 @@ def git_token(request: Request):
     return None
 
 
+async def sweep_forever(core, every):
+    """Silence and lapsed directions are noticed without anyone asking."""
+    while True:
+        await asyncio.sleep(every)
+        try:
+            await run_in_threadpool(core.sweep)
+        except Exception:  # noqa: BLE001 - the next round tries again
+            logging.getLogger("team_sync.pulse").exception("sweep failed")
+
+
 def create_app(settings: Settings | None = None):
     settings = settings or Settings.from_env()
     if not settings.bootstrap_token or len(settings.bootstrap_token) < 16:
@@ -98,7 +109,14 @@ def create_app(settings: Settings | None = None):
     @asynccontextmanager
     async def lifespan(app):
         settings.artifact_dir.mkdir(parents=True, exist_ok=True)
+        sweeper = (
+            asyncio.create_task(sweep_forever(core, settings.sweep_seconds))
+            if settings.sweep_seconds > 0
+            else None
+        )
         yield
+        if sweeper:
+            sweeper.cancel()
         core.engine.dispose()
 
     app = FastAPI(title="CTF Team Sync", version="0.9.0", lifespan=lifespan)
@@ -527,6 +545,36 @@ def create_app(settings: Settings | None = None):
     def signals(project_id: s.ID, token: Token):
         """Cheap status for frequent checks: unread/urgent, human notice, pause, stop."""
         return core.signals(project_id, token)
+
+    @app.get("/api/v1/projects/{project_id}/report")
+    def run_report(project_id: s.ID, token: Token):
+        """What happened in this project, in numbers, plus the same as markdown."""
+        return core.run_report(project_id, token)
+
+    @app.get("/api/v1/projects/{project_id}/handoff-draft")
+    def handoff_draft(project_id: s.ID, token: Token):
+        """A draft handoff for the caller from its directions, tasks, findings and logs."""
+        return core.handoff_draft(project_id, token)
+
+    @app.get("/api/v1/projects/{project_id}/expert-contract")
+    def expert_contract(project_id: s.ID, token: Token):
+        """The rules between agents who ask and experts who answer (versioned)."""
+        return core.expert_contract(project_id, token)
+
+    @app.get("/api/v1/projects/{project_id}/experts")
+    def experts(project_id: s.ID, token: Token):
+        """Usefulness by model and contract version, stopped experts, escalated questions."""
+        return core.experts_overview(project_id, token)
+
+    @app.get("/api/v1/projects/{project_id}/problems")
+    def problems(
+        project_id: s.ID,
+        token: Token,
+        status: Literal["open", "fixed", "ignored", "environment"] | None = None,
+        limit: Annotated[int, Query(ge=1, le=500)] = 200,
+    ):
+        """Problems of the platform (MCP, server, web, instructions), repeats grouped."""
+        return core.list_problems(project_id, token, status, limit)
 
     @app.get("/api/v1/projects/{project_id}/claims")
     def claims(project_id: s.ID, token: Token):

@@ -129,10 +129,18 @@ class WorkflowOperations:
                 )
             )
             if not joined:
-                fail(403, "not_assignee", "Report only activity of a task you hold or joined")
-        return self._activity(
-            db, project, actor, actor, data.state, data.detail, task, data.ttl_seconds
-        )
+                if data.state != "idle":
+                    fail(403, "not_assignee", "Report only activity of a task you hold or joined")
+                task = None  # "idle after releasing it" is simply idle
+        ttl = data.ttl_seconds
+        if data.quiet_minutes:
+            from datetime import timedelta
+
+            now = db.scalar(select(func.clock_timestamp()))
+            actor.quiet_until = now + timedelta(minutes=data.quiet_minutes)
+            actor.quiet_reason = data.detail
+            ttl = max(ttl, data.quiet_minutes * 60)
+        return self._activity(db, project, actor, actor, data.state, data.detail, task, ttl)
 
     def _after_task(self, db, project, actor, caller=None):
         timestamp = db.scalar(select(func.clock_timestamp()))
@@ -204,6 +212,9 @@ class WorkflowOperations:
         self.check_version(task, data.expected_version)
         if actor.role not in {"owner", "coordinator"} and task.created_by_id != actor.id:
             fail(403, "forbidden", "Only the creator or coordinator may change the recipient")
+        if task.kind == "question" and actor.role not in {"owner", "coordinator"}:
+            # A retry is reserved for the expert who answered; only leads may route it.
+            fail(403, "forbidden", "Only a coordinator or person routes an expert question")
         timestamp = db.scalar(select(func.clock_timestamp()))
         if task.status in {"done", "review"}:
             fail(409, "task_in_progress", "The task is completed or waits for flag review")
